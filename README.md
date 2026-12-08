@@ -1,111 +1,81 @@
 # LogPulse
 
-**Predictive incident intelligence.** A LangGraph multi-agent system that reads historical application and infrastructure logs, detects abnormal behaviour, correlates it across services, predicts failures before they happen and recommends what to do, with every claim tied to the log lines behind it. It runs locally on an Ollama model.
+**Early warnings from old logs.** LogPulse is a team of AI agents that reads a system's logs, finds what is abnormal, links related events into incidents and warns you before a failure. Every claim points to the log lines that prove it. It all runs on your own machine with a local model, so no log ever leaves it.
 
-> Status: phase 1 in progress (ingest, baselines, anomaly detection, evidence-cited briefing).
+![Home page: a 3D terrain built from real log data](docs/screenshots/home.jpg)
 
-## How it works
+## What it does
 
-```
-scout → baseline → 8 detectors in parallel → triage → annotate → brief ⇄ verify
-```
+1. **Reads** millions of log lines and groups them into a few dozen message types.
+2. **Learns** what normal looks like for every part of the system.
+3. **Finds** anomalies with 8 detectors running in parallel.
+4. **Challenges** each alarm: a Skeptic agent tries to prove it harmless first.
+5. **Connects** the survivors into incidents and finds the first domino (root cause).
+6. **Explains** it all in plain English, and a checker removes any sentence that doesn't cite real evidence.
 
-- **Statistics finds, the LLM explains.** Detectors scan every line; the LLM never reads raw lines. It reads message *templates* (tens to hundreds per dataset, cached) and a compact evidence pack.
-- **No claim without a citation.** Every statement in the briefing cites evidence ids (`A-0003` anomaly, `T41` template, `M2` metric). A deterministic Verifier rejects uncited statements and numbers that are not in the evidence; the Sentinel gets one retry with the reasons, then failures are dropped.
-- **Early signals without labels.** An anomaly that ends shortly before a high-severity one is marked as a precursor, with the lead time an operator would have had.
+![Early warnings: anomalies light up before failures](docs/screenshots/home-early-warnings.jpg)
 
-Run the whole graph on a dataset:
+## Watch the agents work
 
-```bash
-.venv/Scripts/python -m backend.pipeline openstack
-```
+Press **Run agents** to see which agent is working, what each one hands to the next, and the model writing its answer word by word. **Stop** halts everything in under a second.
 
-## Agents
+![Live run: the agent graph](docs/screenshots/live-run.jpg)
 
-| # | Agent | Job |
+![Live run: the model's output, token count and cost](docs/screenshots/live-model-output.jpg)
+
+## Results
+
+Tested on three real public systems from [Loghub](https://github.com/logpai/loghub). The answer keys are used only for scoring; no detector reads them.
+
+| System | Logs | Result |
 |---|---|---|
-| I | Scout | Parses raw logs into one structured table; mines message templates |
-| II | Cartographer | Learns baselines; mines metrics from log parameters; annotates templates with the LLM |
-| III | Sentinel | Statistical and ML anomaly detection on every window, with evidence |
-| IV | Skeptic | Argues each anomaly is benign; only survivors become incidents |
-| V | Correlator | Groups anomalies into incidents, finds the root-cause component |
-| VI | Oracle | Predicts failure risk and time to failure from precursor signatures |
-| VII | Advisor | Recommends actions and answers questions, with citations |
-| — | Verifier | Rejects any LLM claim that doesn't cite real evidence |
+| OpenStack (cloud) | 207,812 lines | Found all **4 of 4** broken virtual machines |
+| BGL (supercomputer, 7 months) | 4.7 M lines | Caught **95%** of alert episodes (330 of 348) |
+| HDFS (file system) | 11.2 M lines | **F1 0.80**, with no training on labels |
 
-## Datasets
+Warnings come early. On BGL they arrive about 6 hours ahead of the failure (median).
 
-From [Loghub](https://github.com/logpai/loghub) (see [data/README.md](data/README.md)):
+![Analysis: every number, drawn from the saved run](docs/screenshots/analysis.jpg)
 
-| Dataset | System | Lines | Labels |
-|---|---|---|---|
-| OpenStack | Cloud infrastructure (Nova) | 207,820 | 4 VM instances with injected failures |
-| BGL | Blue Gene/L supercomputer, 215 days | 4,747,963 | Alert category per line |
-| HDFS | Hadoop file system, 38.7 hours | 11,175,629 | Normal / anomaly per block |
+## The agents
 
-Labels are used only to score the detectors. No detector reads them.
+| Agent | Job |
+|---|---|
+| Scout | Reads raw logs into one clean table; learns unseen log formats by itself |
+| Cartographer | Learns baselines; turns numbers in log text into metrics; explains message types |
+| Sentinel | Runs 8 detectors and ranks what they find |
+| Skeptic | Argues each anomaly is harmless; only the ones that survive become incidents |
+| Correlator | Groups anomalies into incidents and finds the root cause |
+| Verifier | Plain code, not AI: rejects any sentence that doesn't cite real evidence |
 
-### Adding a new log
+Coming next: **Oracle** (predicts failures), **Advisor** (recommends fixes) and a human approval step.
 
-The three datasets above have hand-written adapters. Any other log can be added without code: the Scout learns its format (`backend/learn.py`).
+## Run it
 
-1. **Code first.** It tries known timestamp layouts near the start of each line (ISO, syslog, Apache, epoch and others), then classifies the header columns that follow: level words, low-cardinality component names, hosts, numbers. The rest of the line is the message. JSON-lines logs are read by key.
-2. **Model second.** If code cannot explain the lines, the local model proposes a regular expression with named groups and a timestamp format.
-3. **Checked by code.** Either proposal is tested on held-out lines from the middle and end of the file, which the proposer never saw. It is accepted only if at least 95% parse.
-
-A recurring identifier (block id, container id, job id, UUID, request id) becomes the session, so the per-session detectors run too. If there is no level column, the level is inferred from words like *error*, *exception* or *timeout*. The window size is chosen from the file's time span. Added logs have no labels, so their detections are reported but not scored.
-
-## Setup
+You need Python 3.11, Node 20.19+ and [Ollama](https://ollama.com).
 
 ```bash
 python -m venv .venv
-.venv/Scripts/python -m pip install -r requirements.txt   # Windows (use .venv/bin/python on macOS/Linux)
+.venv/Scripts/python -m pip install -r requirements.txt   # macOS/Linux: .venv/bin/python
 ollama pull qwen3.5:9b
+cd frontend && npm install && cd ..
 ```
 
-Ingest a dataset into Parquet (after placing raw files under `data/raw/`):
+Put the datasets under `data/raw/` (see [data/README.md](data/README.md)), then:
 
 ```bash
-.venv/Scripts/python -m backend.ingest openstack
+start.bat    # Windows: API on :8000, dashboard on http://localhost:5173
 ```
 
-## Dashboard
+On other systems, start the two parts by hand:
 
 ```bash
-cd frontend && npm install    # first time
-start.bat                     # Windows: API on :8000, dashboard on :5173
+.venv/bin/python -m uvicorn backend.main:app --port 8000
+cd frontend && npx vite --port 5173
 ```
 
-The home page tells the story on a 3D "log terrain" built from a real dataset (time x component, height = log volume): as you scroll, the agents read the logs, learn baselines, sweep for anomalies, link early signals and pin the evidence.
+**Your own logs:** any other log format works without code. The Scout works out the format itself and checks its guess on lines it hasn't seen before using it.
 
-The dashboard is a live view of the event stream: the verified briefing with citation chips that link to their evidence, the scoreboard against labels, and a Live run screen that shows which agent is working, every handoff and decision, the model's output token by token, token use and cost, and a button to stop the run.
+## Built with
 
-The Analysis screen draws every metric for a dataset from the saved run: the log trace with found anomalies against labels, a scoreboard (recall, precision, F1), per-detector performance, a component x time heatmap, anomalies by detector and severity, early-signal lead times, anomaly strength over time, the most frequent templates with the model's meanings, and metrics mined from log text. Charts are hand-drawn SVG with hover readouts.
-
-If port 8000 is taken, run the API on another port and point the dashboard at it: `LOGPULSE_API=http://127.0.0.1:8001 npx vite`.
-
-## API
-
-```bash
-.venv/Scripts/python -m uvicorn backend.main:app --port 8000
-```
-
-| Endpoint | What it returns |
-|---|---|
-| `GET /api/datasets` | Each dataset's status, profile and headline score |
-| `POST /api/datasets/{ds}/run` | Starts the agent graph in the background |
-| `POST /api/datasets/{ds}/stop` | Human stop: cancels a live run at once (an open model stream is closed) |
-| `GET /api/datasets/{ds}/windows` | Per-window volume, errors, warnings and mined metrics |
-| `GET /api/datasets/{ds}/templates` | Message templates with LLM annotations and metric slots |
-| `GET /api/datasets/{ds}/anomalies[/{id}]` | Ranked anomalies; one anomaly with its raw evidence lines |
-| `GET /api/datasets/{ds}/brief` | The verified Sentinel briefing |
-| `GET /api/datasets/{ds}/terrain` | Time x component log-volume grid with anomalies and early-signal links (home page) |
-| `GET /api/datasets/{ds}/incidents` | Incidents from the Correlator: grouped anomalies, root cause, chain, lead time |
-| `GET /api/datasets/{ds}/evaluation` | Scores against labels (per instance, block or alert episode) |
-| `GET /api/datasets/{ds}/lines` | Raw log lines by id, time range, template or session |
-| `GET /api/audit` | Hash-chained event ledger and a chain check |
-| `WS /ws` | Recent events, then live agent steps, handoffs, decisions, the model's token stream and heartbeats |
-
-## Stack
-
-FastAPI · LangGraph · Ollama (`qwen3.5:9b`) · Drain3 · DuckDB + Parquet · scikit-learn · React + Vite + Tailwind · three.js (react-three-fiber) · Lenis
+FastAPI · LangGraph · Ollama (Qwen 3.5, 9B) · Drain3 · DuckDB + Parquet · scikit-learn · React + Vite + Tailwind · three.js
