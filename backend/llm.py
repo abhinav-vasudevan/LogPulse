@@ -141,7 +141,7 @@ async def chat_json(
         data = json.loads(text)
     except json.JSONDecodeError as e:
         raise LLMError(f"Model returned invalid JSON ({e}); first 200 chars: {text[:200]!r}") from e
-    return LLMResult(
+    res = LLMResult(
         data=data,
         text=text,
         model=MODEL,
@@ -150,6 +150,9 @@ async def chat_json(
         tokens_out=raw.get("eval_count", chunks),
         raw=raw,
     )
+    from . import usage
+    usage.record(MODEL, res.tokens_in, res.tokens_out, latency_ms)
+    return res
 
 
 async def health() -> dict:

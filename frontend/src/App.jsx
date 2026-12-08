@@ -11,9 +11,10 @@ import Analysis from './views/Analysis'
 import Detect from './views/Detect'
 import Evidence from './views/Evidence'
 import Logs from './views/Logs'
+import Anomalies from './views/Anomalies'
 
 const VIEWS = { overview: Overview, analysis: Analysis, live: LiveRun, detect: Detect, evidence: Evidence, logs: Logs,
-  anomalies: Evidence, templates: Evidence }
+  anomalies: Anomalies, templates: Evidence }
 
 export default function App() {
   const { ds, view } = useRoute()

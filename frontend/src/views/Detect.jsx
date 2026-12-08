@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useState } from 'react'
 import clsx from 'clsx'
 import { AnimatePresence, motion } from 'framer-motion'
-import { Activity, CircleStop, Clock, Download, GitBranch, Gauge, MapPin, Play, Radar, Scale, ScrollText, Table2 } from 'lucide-react'
+import { Activity, ArrowRight, CircleStop, ClipboardList, Clock, Download, GitBranch, Gauge, MapPin, Play, Radar, Scale, ScrollText, Table2 } from 'lucide-react'
 import { Button, Card, CardHead, Cite, Empty, Tag, SEVERITY_TONE } from '../components/ui'
 import { INK, SEV_COLOR, compact } from '../components/charts'
 import { dur, fmtInt, fmtNum, stamp, useData } from '../lib/hooks'
@@ -10,7 +10,7 @@ import { useStore } from '../store/useStore'
 import { LiveAlertBody } from './Evidence'
 
 const pretty = (s) => (s || '').replace(/_/g, ' ')
-const SPEEDS = [1, 2, 5, 10, 25]
+const SPEEDS = [1, 2, 5, 10, 25, 60] // 60 = as fast as the machine allows
 const pct = (x) => (x == null ? '—' : `${(x * 100).toFixed(x < 0.1 ? 2 : 1)}%`)
 const windowLabel = (w) => (w || '').replace(/^(\d+) (\w+?)s?$/, '$1-$2')
 const DET_COLOR = {
@@ -239,6 +239,61 @@ function WindowTable({ live }) {
   )
 }
 
+// ---------------------------------------------------------------- end-of-replay report
+
+function ReplayReport({ ds, live }) {
+  // fetched when the replay ends (or is stopped): every alert, not just the newest the dashboard keeps
+  const { data: r } = useData(live.running ? null : `/datasets/${ds}/live/report?s=${live.session}`)
+  if (live.running || !r) return null
+  const o = r.ops, fa = r.full_analysis, sev = o.by_severity
+  return (
+    <Card>
+      <CardHead fig={<ClipboardList size={12} />} title={`Replay report · ${live.reason === 'stopped' ? 'stopped by you' : 'reached the end of the log'}`}
+        note={<>Log time <span className="num">{stamp(r.from)}</span> → <span className="num">{stamp(r.to)}</span> ({dur(o.log_span_s)} of log) replayed in {dur(o.wall_s)} of wall clock.</>}
+        right={<a className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[6px] border border-rule-2 text-[12px] hover:bg-ink/[0.04]" href={`/api/datasets/${ds}/live/export?kind=alerts`} download><Download size={13} /> All alerts CSV</a>} />
+      <div className="grid grid-cols-2 lg:grid-cols-5 border-t border-b border-rule">
+        <Kpi label="Windows · lines" value={fmtInt(o.windows)} sub={`${compact(o.lines)} lines`} />
+        <Kpi label="Alerts raised" value={fmtInt(o.alerts)} sub={<><span className="text-fault">{sev.high} high</span> · {sev.medium} medium · {sev.low} low</>} />
+        <Kpi label="Resolved · still open" value={`${fmtInt(o.resolved)} · ${fmtInt(o.open)}`} sub={`${o.alerts_per_day ?? '—'} alerts per day of log`} />
+        <Kpi label="Mean time to detect" value={dur(o.mttd_s)} sub="first evidence line → alert" />
+        <Kpi label="Latency per window" value={`${o.proc_ms_avg ?? '—'} ms`} sub={`p95 ${o.proc_ms_p95} ms · ${compact(o.throughput_lps || 0)} lines/s`} />
+      </div>
+      {fa && (
+        <div className="px-5 py-3 text-[12.5px] leading-relaxed border-b border-rule">
+          Over this stretch of log the full analysis holds <b className="num">{fmtInt(fa.all_in_range)}</b> anomalies; <b className="num">{fmtInt(fa.anomalies_in_range)}</b> come
+          from the 6 window detectors that run live, and the replay raised an alert on <b className="num">{fmtInt(fa.matched_by_live)}</b> of them.
+          {fa.incidents.length > 0 && <> Its alerts belong to {fa.incidents.length} incident{fa.incidents.length > 1 ? 's' : ''}: {fa.incidents.slice(0, 8).map((id) => <Cite key={id} id={id} ds={ds} className="mr-1" />)}{fa.incidents.length > 8 ? '…' : ''}</>}
+          <a className="ml-1 inline-flex items-center gap-1 text-signal" href={`#/${ds}/anomalies`}>See every anomaly in the whole log <ArrowRight size={13} /></a>
+        </div>
+      )}
+      <div className="max-h-[420px] overflow-auto">
+        <table className="w-full text-[12px] border-collapse">
+          <thead className="sticky top-0 bg-sheet z-10 border-b border-rule">
+            <tr className="text-left text-ink-3">
+              {['Alert', 'Severity', 'What', 'Started', 'Detected (log time)', 'Resolved', 'Lasted', 'Measured', 'Full analysis'].map((h) => <th key={h} className="px-2 py-1.5 font-medium whitespace-nowrap">{h}</th>)}
+            </tr>
+          </thead>
+          <tbody>
+            {r.alerts.map((a) => (
+              <tr key={a.id} className="border-b border-rule/60">
+                <td className="px-2 py-1 num font-semibold" style={{ color: DET_COLOR[a.detector] }}>{a.id}</td>
+                <td className="px-2 py-1"><Tag tone={SEVERITY_TONE[a.severity]} className="h-[19px]">{a.severity}</Tag></td>
+                <td className="px-2 py-1 whitespace-nowrap">{a.title} <span className="text-ink-3">· {pretty(a.detector)}</span></td>
+                <td className="px-2 py-1 num whitespace-nowrap">{stamp(a.start)}</td>
+                <td className="px-2 py-1 num whitespace-nowrap">{stamp(a.detected_log_ts)}</td>
+                <td className="px-2 py-1 num whitespace-nowrap">{a.status === 'resolved' ? stamp(a.resolved_at) : <span className="text-fault">open</span>}</td>
+                <td className="px-2 py-1 num whitespace-nowrap">{dur(a.duration_s)}</td>
+                <td className="px-2 py-1 num whitespace-nowrap">{fmtNum(a.value)}{a.baseline != null && <span className="text-ink-3"> vs {fmtNum(a.baseline)}</span>} · z {a.z}</td>
+                <td className="px-2 py-1 whitespace-nowrap">{a.anomaly ? <><Cite id={a.anomaly} ds={ds} />{a.incident && <Cite id={a.incident} ds={ds} className="ml-1" />}</> : <span className="text-ink-3">—</span>}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </Card>
+  )
+}
+
 // ---------------------------------------------------------------- page
 
 export default function Detect({ ds }) {
@@ -287,7 +342,7 @@ export default function Detect({ ds }) {
             <div className="flex h-10 rounded-[6px] border border-rule-2 p-0.5 bg-sheet">
               {SPEEDS.map((v) => (
                 <button key={v} type="button" onClick={() => changeSpeed(v)}
-                  className={clsx('px-2.5 rounded-[4px] text-[12.5px] num', speed === v ? 'bg-ink text-paper' : 'text-ink-2')}>{v}</button>
+                  className={clsx('px-2.5 rounded-[4px] text-[12.5px] num', speed === v ? 'bg-ink text-paper' : 'text-ink-2')}>{v === 60 ? 'Max' : v}</button>
               ))}
             </div>
           </label>
@@ -306,6 +361,7 @@ export default function Detect({ ds }) {
         </Empty></Card>
       ) : (
         <>
+          <ReplayReport ds={ds} live={live} />
           <OpsStrip live={live} ds={ds} />
           <Card>
             <CardHead fig={<Radar size={12} className={running ? 'text-fault pulse-dot' : ''} />} title="The log as it arrives"

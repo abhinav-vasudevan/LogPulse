@@ -86,6 +86,12 @@ def topology():
     return {**pipeline.TOPOLOGY, "detectors": DETECTOR_INFO}
 
 
+@app.get("/api/usage")
+def usage_summary():
+    from . import usage
+    return usage.summary()
+
+
 @app.get("/api/audit")
 def audit(limit: int = Query(500, le=5000)):
     return {"events": events.history(limit), "chain": events.verify_chain()}
@@ -191,6 +197,14 @@ def live_stop(ds: str):
 @app.post("/api/datasets/{ds}/live/speed")
 def live_speed(ds: str, speed: float = Query(..., ge=0.5, le=60)):
     return live.set_speed(_ds(ds), speed)
+
+
+@app.get("/api/datasets/{ds}/live/report")
+def live_report(ds: str):
+    r = live.report(_ds(ds))
+    if r is None:
+        raise HTTPException(404, "No live replay yet: start live detection first")
+    return r
 
 
 @app.get("/api/datasets/{ds}/live/export")

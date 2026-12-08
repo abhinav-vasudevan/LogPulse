@@ -399,6 +399,39 @@ def export_csv(ds: str, kind: str) -> str | None:
     return buf.getvalue()
 
 
+SLIM = ("id", "severity", "status", "detector", "title", "metric", "metric_name", "start", "peak", "end",
+        "detected_log_ts", "detected_at", "first_line_ts", "ttd_s", "resolved_at", "duration_s", "windows", "value",
+        "baseline", "ratio", "z", "score", "components", "template_ids", "anomaly", "incident", "skeptic")
+
+
+def report(ds: str) -> dict | None:
+    """Everything the current (or last) replay found, for the end-of-run report:
+    every alert (the dashboard keeps only the newest), engine health, and how the
+    live alerts line up with the full analysis over the same stretch of log."""
+    st = STREAMS.get(ds) or {}
+    rp = st.get("replay")
+    if not rp:
+        return None
+    alerts = [{k: a.get(k) for k in SLIM} for a in rp.alerts]
+    out = {"session": st.get("session"), "running": bool(st.get("running")), "ops": rp.ops(),
+           "window": DATASETS[ds]["window"], "alerts": alerts, "by_detector": dict(rp.counts)}
+    if rp.history:
+        i0, i1 = rp.history[0]["i"], rp.history[-1]["i"]
+        out["from"], out["to"] = rp.history[0]["w"], rp.history[-1]["w_end"]
+        live_dets = set(online.LIVE_DETECTORS)
+        batch = [a for a in rp.anoms if a["detector"] in live_dets and a["i_start"] <= i1 and a["i_end"] >= i0]
+        matched = {a["anomaly"] for a in rp.alerts if a.get("anomaly")}
+        out["full_analysis"] = {
+            "anomalies_in_range": len(batch),
+            "matched_by_live": len([a for a in batch if a["id"] in matched]),
+            "all_in_range": len([a for a in rp.anoms if a["i_start"] <= i1 and a["i_end"] >= i0]),
+            "incidents": sorted({a["incident"] for a in rp.alerts if a.get("incident")}),
+            "note": "The live replay runs the 6 window detectors; the full analysis adds the session detectors, "
+                    "the Skeptic and the Correlator over the whole log.",
+        }
+    return out
+
+
 def alert(ds: str, aid: str) -> dict | None:
     rp = (STREAMS.get(ds) or {}).get("replay")
     if not rp:

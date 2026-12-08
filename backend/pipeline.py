@@ -47,7 +47,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, Send, interrupt
 
-from . import advisor, baseline, brief, cartographer, correlator, events, ingest, llm, oracle, sentinel, skeptic
+from . import advisor, baseline, brief, cartographer, correlator, events, ingest, llm, oracle, sentinel, skeptic, usage
 from .config import DATASETS
 
 AGENTS = {
@@ -97,6 +97,8 @@ class RunState(TypedDict, total=False):
 
 async def _emit(kind: str, node: str, state: dict, **extra) -> None:
     num, name = AGENTS[node]
+    if kind == "agent_start":
+        usage.set_context(ds=state.get("dataset"), agent=node)  # model calls in this step are billed to it
     await events.publish({
         "type": kind, "agent": name, "numeral": num, "node": node,
         "dataset": state.get("dataset"), "run_id": state.get("run_id"), **extra,

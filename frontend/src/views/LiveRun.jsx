@@ -338,18 +338,23 @@ function useRates() {
   return [rates, update]
 }
 
-const usd = (x) => (x < 0.01 && x > 0 ? `$${x.toFixed(5)}` : `$${x.toFixed(2)}`)
+export const usd = (x) => (x < 0.01 && x > 0 ? `$${x.toFixed(4)}` : `$${(x || 0).toFixed(2)}`)
 
 function Usage({ ds }) {
   const usage = useStore((s) => s.usage[ds])
   const session = useStore((s) => s.llm)
   const stream = useStore((s) => s.stream[ds])
   const [rates, setRate] = useRates()
+  const { data: all } = useData('/usage')
+  const hw = all?.rates
   const live = stream && !stream.done ? stream.tokens_out || 0 : 0
   const tin = usage?.tokensIn || 0
   const tout = (usage?.tokensOut || 0) + live
   const cloud = (tin * rates.in + tout * rates.out) / 1e6
   const sessionCloud = (session.tokensIn * rates.in + (session.tokensOut + live) * rates.out) / 1e6
+  // energy: model time x machine power x electricity price (rates from the API settings)
+  const energy = hw ? ((usage?.ms || 0) / 3.6e6) * (hw.watts / 1000) * hw.kwh_price : 0
+  const allCloud = all ? (all.total.tokens_in * rates.in + all.total.tokens_out * rates.out) / 1e6 : 0
   return (
     <Card>
       <CardHead fig={<Cpu size={12} />} title="Tokens and cost" note="This run, counted live as the model writes." />
@@ -373,9 +378,17 @@ function Usage({ ds }) {
           <Reading label="Model time" value={usage?.ms ? fmtMs(usage.ms) : '—'} />
         </div>
         <div className="mt-4 pt-3 border-t border-rule flex flex-col gap-1.5">
-          <Reading label="Actual cost (local model)" value="$0.00" tone="var(--color-signal)" />
+          <Reading label="Cloud bill (model runs locally)" value="$0.00" tone="var(--color-signal)" />
+          <Reading label="Energy, this run" value={hw ? usd(energy) : '—'} />
           <Reading label="Cloud-equivalent, this run" value={usd(cloud)} />
-          <Reading label="Cloud-equivalent, this session" value={usd(sessionCloud)} />
+          <Reading label="Cloud-equivalent, since API start" value={usd(sessionCloud)} />
+        </div>
+        <div className="mt-3 pt-3 border-t border-rule flex flex-col gap-1.5">
+          <p className="text-[11.5px] text-ink-3">All runs to date{all?.since ? ` (since ${new Date(all.since * 1000).toLocaleDateString('en-GB')})` : ''}, kept across restarts</p>
+          <Reading label="Model calls · tokens" value={all ? `${fmtInt(all.total.calls)} · ${fmtInt(all.total.tokens_in + all.total.tokens_out)}` : '—'} />
+          <Reading label="Model time" value={all ? fmtMs(all.total.ms) : '—'} />
+          <Reading label="Energy" value={all ? `${usd(all.total.energy_usd)} (${all.total.energy_kwh.toFixed(3)} kWh)` : '—'} />
+          <Reading label="Cloud-equivalent" value={all ? usd(allCloud) : '—'} />
         </div>
         <details className="mt-3 text-[11.5px] text-ink-3">
           <summary className="cursor-pointer select-none">Estimate rates (USD per million tokens)</summary>
@@ -388,7 +401,7 @@ function Usage({ ds }) {
               </label>
             ))}
           </div>
-          <p className="mt-2 leading-snug">An estimate for comparison only: what the same tokens would cost on a hosted model at these rates.</p>
+          <p className="mt-2 leading-snug">Cloud-equivalent: what the same tokens would cost on a hosted model at these rates. Energy uses {hw ? `${hw.watts} W at $${hw.kwh_price}/kWh` : 'the API settings'} (LOGPULSE_WATTS, LOGPULSE_KWH_PRICE).</p>
         </details>
       </div>
     </Card>
