@@ -33,8 +33,16 @@ DATASETS: dict[str, dict] = {
     "bgl": {
         "title": "BGL",
         "kind": "Supercomputer (Blue Gene/L, LLNL)",
-        "window": "1 hour",
-        "window_s": 3600,
+        "window": "5 minutes",
+        "window_s": 300,
+        # spans fixed in time, so a finer window keeps the same meaning
+        "baseline_s": 48 * 3600,     # detectors compare with the last 48 hours
+        "horizon_s": 12 * 3600,      # an early signal may come up to 12 hours before
+        "corr_gap_s": 2 * 3600,      # linked anomalies are at most 2 hours apart
+        "corr_span_s": 24 * 3600,    # an incident covers at most 24 hours
+
+        "merge_s": 3600,
+        "episode_bridge_s": 2 * 3600,  # labelled alerts less than 2 hours apart form one episode
         "label_kind": "Alert category per line (first column)",
         "session_name": None,
         "description": (
@@ -97,6 +105,20 @@ _load_user_datasets()
 
 ERROR_LEVELS = ("ERROR", "SEVERE", "FATAL", "FAILURE", "CRITICAL")
 WARN_LEVELS = ("WARN", "WARNING")
+
+
+def span_windows(ds: str, key: str, default: int) -> int:
+    """A span from the dataset config (in seconds) as a number of windows; `default`
+    windows when the dataset does not set it."""
+    sec = DATASETS[ds].get(key)
+    if not sec:
+        return default
+    return max(1, round(sec / DATASETS[ds]["window_s"]))
+
+
+def episode_gap(ds: str) -> int:
+    """Gap (in windows) bridged when labelled windows are merged into episodes."""
+    return max(1, span_windows(ds, "episode_bridge_s", 2) - 1)
 
 
 def processed_dir(ds: str) -> Path:

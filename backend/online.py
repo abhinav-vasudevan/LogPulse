@@ -58,6 +58,7 @@ class OnlineDetector:
         self.tids = d["mat"].columns.to_numpy()
         self.templates = d["templates"]
         self.n = len(self.win)
+        self.K = d["K"]
         self.warm = max(MIN_P, int(0.1 * self.n))
         self.metrics = []
         for m in d["metrics"]:
@@ -73,10 +74,12 @@ class OnlineDetector:
     def reset(self, start: int) -> None:
         """Start the clock at window `start`; earlier windows are history, already seen."""
         self.t = 0
-        self.hist = {c: deque(maxlen=K) for c in self.cols}
-        self.mhist = {m["id"]: deque(maxlen=K) for m in self.metrics}
+        k = self.K
+        self.hist = {c: deque(maxlen=k) for c in self.cols}
+        self.mhist = {m["id"]: deque(maxlen=k) for m in self.metrics}
         self.mlast = {m["id"]: np.nan for m in self.metrics}
-        self.thist: deque = deque(maxlen=K)
+        self.tlen = 0                                  # template history as a ring of row indices
+        self.tsum = np.zeros(self.mat.shape[1])        # running sum over the trailing windows
         self.seen = np.zeros(self.mat.shape[1], dtype=bool)
         for i in range(start):
             self.step(i, silent=True)
@@ -112,8 +115,8 @@ class OnlineDetector:
                 self.mlast[m["id"]] = x
 
         row = self.mat[i]
-        if len(self.thist) >= MIN_P:
-            lam = np.mean(np.array(self.thist), axis=0) + 0.5
+        if self.tlen >= MIN_P:
+            lam = self.tsum / self.tlen + 0.5
             cand = np.flatnonzero((row >= 10) & (row >= 5 * lam))
             if len(cand) and not silent:
                 sf = poisson.sf(row[cand] - 1, lam[cand])
@@ -127,7 +130,11 @@ class OnlineDetector:
                                          "value": float(row[j]), "baseline": round(float(lam[j] - 0.5), 2),
                                          "z": round(float(np.log2(r) * 2), 2), "ratio": round(r, 1), "template_id": tid,
                                          "bursting": sorted(int(self.tids[x]) for x in hit)[:10]})
-        self.thist.append(row)
+        self.tsum += row
+        if self.tlen < self.K:
+            self.tlen += 1
+        else:
+            self.tsum -= self.mat[i - self.K]
 
         new = np.flatnonzero((row > 0) & ~self.seen)
         if not silent and i >= self.warm and len(new):
@@ -145,7 +152,7 @@ class OnlineDetector:
 
     def top_templates(self, i: int, k: int = 3) -> list[dict]:
         """Which messages rose most in window i versus the trailing baseline."""
-        lo = max(0, i - K)
+        lo = max(0, i - self.K)
         base = self.mat[lo:i].mean(axis=0) if i > lo else np.zeros(self.mat.shape[1])
         ex = self.mat[i] - base
         out = []

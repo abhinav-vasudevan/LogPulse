@@ -104,19 +104,20 @@ function reduce(s, ev) {
 }
 
 const LIVE_WINDOWS = 160
+const liveQueue = []
 const LIVE_ALERTS = 300
 
 function reduceLive(s, ev) {
   const ds = ev.dataset
   const cur = s.live[ds]
   if (ev.type === 'live_start') {
-    return { live: { ...s.live, [ds]: { ...ev, running: true, windows: [], alerts: [], lines: [], counts: {}, last: null } } }
+    return { live: { ...s.live, [ds]: { ...ev, running: true, windows: [], alerts: [], lines: [], counts: {}, last: null, ops: null } } }
   }
   if (!cur || (ev.session && cur.session && ev.session !== cur.session)) return {}
   if (ev.type === 'live_window') {
     const lines = [...(ev.lines || []).map((l) => ({ ...l, w: ev.i })), ...cur.lines].slice(0, 60)
-    const { lines: _drop, ...w } = ev
-    return { live: { ...s.live, [ds]: { ...cur, windows: [...cur.windows, w].slice(-LIVE_WINDOWS), lines, counts: ev.counts, last: w } } }
+    const { lines: _drop, ops, counts, ...w } = ev
+    return { live: { ...s.live, [ds]: { ...cur, windows: [...cur.windows, w].slice(-LIVE_WINDOWS), lines, counts, ops, last: w } } }
   }
   if (ev.type === 'live_alert') {
     const a = ev.alert
@@ -165,6 +166,21 @@ export const useStore = create((set, get) => ({
         let s = { ...get(), events: [] }
         for (const e of ev.events) s = { ...s, ...reduce(s, e) }
         set({ events: s.events, agents: s.agents, runs: s.runs, llm: s.llm, usage: s.usage, heartbeat: s.heartbeat, review: s.review })
+        return
+      }
+      // live detection can send dozens of windows a second: apply them in one update per frame
+      if (ev.type.startsWith('live_')) {
+        liveQueue.push(ev)
+        if (liveQueue.length === 1) {
+          requestAnimationFrame(() => {
+            const batch = liveQueue.splice(0)
+            set((s) => {
+              let live = s.live
+              for (const e of batch) live = reduceLive({ ...s, live }, e).live || live
+              return { live }
+            })
+          })
+        }
         return
       }
       set((s) => reduce(s, ev))

@@ -1,16 +1,18 @@
-import { useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useState } from 'react'
 import clsx from 'clsx'
 import { AnimatePresence, motion } from 'framer-motion'
-import { CircleStop, Clock, GitBranch, Gauge, MapPin, Play, Radar, Scale, ScrollText } from 'lucide-react'
+import { Activity, CircleStop, Clock, Download, GitBranch, Gauge, MapPin, Play, Radar, Scale, ScrollText, Table2 } from 'lucide-react'
 import { Button, Card, CardHead, Cite, Empty, Tag, SEVERITY_TONE } from '../components/ui'
 import { INK, SEV_COLOR, compact } from '../components/charts'
-import { fmtInt, fmtNum, fmtTime, useData } from '../lib/hooks'
+import { dur, fmtInt, fmtNum, stamp, useData } from '../lib/hooks'
 import { liveSpeed, liveStart, liveStop } from '../lib/api'
 import { useStore } from '../store/useStore'
 import { LiveAlertBody } from './Evidence'
 
 const pretty = (s) => (s || '').replace(/_/g, ' ')
 const SPEEDS = [1, 2, 5, 10, 25]
+const pct = (x) => (x == null ? '—' : `${(x * 100).toFixed(x < 0.1 ? 2 : 1)}%`)
+const windowLabel = (w) => (w || '').replace(/^(\d+) (\w+?)s?$/, '$1-$2')
 const DET_COLOR = {
   error_spike: INK.fault, warn_spike: INK.amber, volume_spike: '#3f6fb0', metric_shift: INK.truth,
   template_burst: INK.signal, new_template: '#7a6a2c',
@@ -76,10 +78,11 @@ function StreamChart({ live }) {
       </svg>
       {hw && (
         <div className="card absolute top-0 left-2 px-2.5 py-2 text-[11.5px] leading-snug pointer-events-none" style={{ boxShadow: 'var(--shadow-raise)' }}>
-          <p className="num font-medium">{hw.w.replace('T', ' ').slice(0, 16)}</p>
-          <p>{fmtInt(hw.n)} lines · <span className="text-fault">{fmtInt(hw.err)} errors</span> · {fmtInt(hw.warn)} warnings</p>
+          <p className="num font-medium">{stamp(hw.w)} → {stamp(hw.w_end).slice(11)}</p>
+          <p>{fmtInt(hw.n)} lines · <span className="text-fault">{fmtInt(hw.err)} errors ({pct(hw.err_rate)})</span> · {fmtInt(hw.warn)} warnings · {hw.ntpl} message types{hw.new_tpl > 0 && <> · {hw.new_tpl} new</>}</p>
           <p className="text-ink-3">z: errors {hw.z.error_spike} · warnings {hw.z.warn_spike} · volume {hw.z.volume_spike}</p>
           {hw.risk != null && <p className="text-truth">Oracle risk {hw.risk.toFixed(2)}</p>}
+          <p className="text-ink-3">processed in {hw.proc_ms} ms</p>
           {hw.fired.length > 0 && <p className="text-fault font-medium">Fired: {hw.fired.join(', ')}</p>}
         </div>
       )}
@@ -95,10 +98,11 @@ function StreamChart({ live }) {
 
 // ---------------------------------------------------------------- alerts
 
-function AlertCard({ a, ds, onOpen, selected }) {
+// memo: an alert re-renders only when it changes, not on every arriving window
+const AlertCard = memo(function AlertCard({ a, ds, onOpen, selected }) {
   const lead = a.templates?.[0]
   return (
-    <motion.li layout="position" initial={{ opacity: 0, y: -8, backgroundColor: 'rgba(176,32,78,0.10)' }}
+    <motion.li initial={{ opacity: 0, y: -8, backgroundColor: 'rgba(176,32,78,0.10)' }}
       animate={{ opacity: 1, y: 0, backgroundColor: 'rgba(0,0,0,0)' }} transition={{ duration: 0.6, ease: [0.16, 1, 0.3, 1] }}
       className={clsx('border-b border-rule last:border-0 px-4 py-3 cursor-pointer hover:bg-ink/[0.03]', selected && 'bg-signal-wash')}
       onClick={() => onOpen(a.id)}>
@@ -107,11 +111,16 @@ function AlertCard({ a, ds, onOpen, selected }) {
         <Tag tone={SEVERITY_TONE[a.severity]} className="h-[19px]">{a.severity}</Tag>
         <span className="text-[13px] font-medium">{a.title}</span>
         <span className="text-[11.5px] text-ink-3">· {pretty(a.detector)}</span>
-        {a.windows > 1 && <Tag className="h-[19px]">ongoing · {a.windows} windows</Tag>}
+        {a.status === 'resolved'
+          ? <Tag tone="signal" className="h-[19px]">resolved · lasted {dur(a.duration_s)}</Tag>
+          : <Tag tone="fault" className="h-[19px]">open{a.windows > 1 ? ` · ${a.windows} windows` : ''}</Tag>}
       </div>
       <div className="mt-1.5 grid gap-x-4 gap-y-1 text-[12px] sm:grid-cols-[auto_1fr]">
         <span className="text-ink-3 inline-flex items-center gap-1"><Clock size={12} />When</span>
-        <span>log window <b className="num">{fmtTime(a.start)}</b> · caught at <span className="num">{new Date(a.detected_at * 1000).toLocaleTimeString('en-GB')}</span>, the moment that window arrived</span>
+        <span className="flex flex-col gap-0.5">
+          <span>started <b className="num">{stamp(a.start)}</b> · peak <span className="num">{stamp(a.peak)}</span> · {a.status === 'resolved' ? <>resolved <span className="num">{stamp(a.resolved_at)}</span></> : <>last seen <span className="num">{stamp(a.end)}</span></>}</span>
+          <span className="text-ink-2">first evidence line <span className="num">{stamp(a.first_line_ts, true)}</span> · detected at log time <span className="num">{stamp(a.detected_log_ts)}</span>{a.ttd_s != null && <> (<b className="num">{dur(a.ttd_s)}</b> after the first line)</>} · wall clock <span className="num">{new Date(a.detected_at * 1000).toLocaleTimeString('en-GB')}</span></span>
+        </span>
         <span className="text-ink-3 inline-flex items-center gap-1"><Scale size={12} />How</span>
         <span><b className="num">{fmtNum(a.value)}</b>{a.baseline != null && <> vs usual <b className="num">{fmtNum(a.baseline)}</b></>}{a.ratio != null && <> ({a.ratio}×)</>} · z <b className="num">{a.z}</b>{a.corroborated_by.length > 0 && <> · also {a.corroborated_by.map(pretty).join(', ')}</>}</span>
         <span className="text-ink-3 inline-flex items-center gap-1"><MapPin size={12} />Where</span>
@@ -132,6 +141,101 @@ function AlertCard({ a, ds, onOpen, selected }) {
         </span>
       </div>
     </motion.li>
+  )
+})
+
+// ---------------------------------------------------------------- engine metrics
+
+function Kpi({ label, value, sub, tone }) {
+  return (
+    <div className="px-4 py-3 border-r border-b border-rule min-w-0">
+      <p className="text-[11px] text-ink-3 truncate">{label}</p>
+      <p className={clsx('num text-[19px] font-semibold leading-tight mt-0.5 truncate', tone)}>{value}</p>
+      {sub && <p className="num text-[11px] text-ink-3 truncate mt-0.5">{sub}</p>}
+    </div>
+  )
+}
+
+function OpsStrip({ live, ds }) {
+  const o = live.ops, last = live.last
+  if (!o || !last) return null
+  const sev = o.by_severity || {}
+  return (
+    <Card>
+      <CardHead fig={<Activity size={12} />} title="Detection engine"
+        note="Measured on every window: how much was read, how fast, and what is open right now. Times are log time unless marked wall clock."
+        right={
+          <span className="flex gap-2">
+            <a className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[6px] border border-rule-2 text-[12px] hover:bg-ink/[0.04]" href={`/api/datasets/${ds}/live/export?kind=windows`} download><Download size={13} /> Windows CSV</a>
+            <a className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[6px] border border-rule-2 text-[12px] hover:bg-ink/[0.04]" href={`/api/datasets/${ds}/live/export?kind=alerts`} download><Download size={13} /> Alerts CSV</a>
+          </span>
+        } />
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 border-t border-rule [&>*:nth-child(6n)]:border-r-0">
+        <Kpi label="Log clock (current window end)" value={stamp(last.w_end).slice(11)} sub={stamp(last.w_end).slice(0, 10)} />
+        <Kpi label="Windows processed" value={fmtInt(o.windows)} sub={`of ${fmtInt(last.of - live.start)} · ${dur(o.log_span_s)} of log`} />
+        <Kpi label="Lines processed" value={compact(o.lines)} sub={`${fmtInt(last.n)} in this window`} />
+        <Kpi label="Engine throughput" value={o.throughput_lps == null ? '—' : `${compact(o.throughput_lps)}/s`} sub="lines per second of processing" />
+        <Kpi label="Latency per window" value={o.proc_ms_avg == null ? '—' : `${o.proc_ms_avg} ms`} sub={`p95 ${o.proc_ms_p95} ms · max ${o.proc_ms_max} ms`} />
+        <Kpi label="Wall clock running" value={dur(o.wall_s)} sub={`replay at ${live.speed ?? '—'} windows/s`} />
+        <Kpi label="Alerts open" value={fmtInt(o.open)} tone={o.open ? 'text-fault' : undefined} sub={`${fmtInt(o.resolved)} resolved · ${fmtInt(o.alerts)} total`} />
+        <Kpi label="By severity" value={<><span className="text-fault">{sev.high ?? 0}</span> · <span className="text-amber-ink">{sev.medium ?? 0}</span> · {sev.low ?? 0}</>} sub="high · medium · low" />
+        <Kpi label="Alert rate" value={o.alerts_per_day == null ? '—' : `${o.alerts_per_day}/day`} sub="per day of log time" />
+        <Kpi label="Mean time to detect" value={dur(o.mttd_s)} sub="first evidence line → alert" />
+        <Kpi label="Error rate now" value={pct(last.err_rate)} tone={last.err_rate > 0.05 ? 'text-fault' : undefined} sub={`${fmtInt(last.err)} errors · ${fmtInt(last.warn)} warnings`} />
+        <Kpi label="Message types now" value={fmtInt(last.ntpl)} sub={last.new_tpl ? `${last.new_tpl} never seen before` : 'none new'} />
+      </div>
+    </Card>
+  )
+}
+
+const td = 'px-2 py-1 num text-right whitespace-nowrap'
+const WindowRow = memo(function WindowRow({ w, nmet, hasRisk, threshold }) {
+  return (
+    <tr className={clsx('border-b border-rule/60', w.fired.length && 'bg-fault-wash')}>
+      <td className="px-2 py-1 num whitespace-nowrap">{stamp(w.w)} → {stamp(w.w_end).slice(11)}</td>
+      <td className={td}>{fmtInt(w.n)}</td>
+      <td className={clsx(td, w.err && 'text-fault')}>{fmtInt(w.err)}</td>
+      <td className={td}>{pct(w.err_rate)}</td>
+      <td className={td}>{fmtInt(w.warn)}</td>
+      <td className={td}>{w.ntpl}</td>
+      <td className={clsx(td, w.new_tpl && 'text-fault font-semibold')}>{w.new_tpl}</td>
+      {['error_spike', 'warn_spike', 'volume_spike'].map((k) => (
+        <td key={k} className={clsx(td, w.z[k] >= 4 && 'text-fault font-semibold')}>{w.z[k]}</td>
+      ))}
+      {Array.from({ length: nmet }, (_, j) => <td key={j} className={td}>{w.metrics?.[j]?.p95 ?? '—'}</td>)}
+      {hasRisk && <td className={clsx(td, threshold != null && w.risk >= threshold && 'text-truth font-semibold')}>{w.risk?.toFixed(2) ?? '—'}</td>}
+      <td className={td}>{w.proc_ms}</td>
+      <td className="px-2 py-1 num whitespace-nowrap text-fault">{w.fired.join(', ')}</td>
+    </tr>
+  )
+})
+
+function WindowTable({ live }) {
+  const rows = live.windows.slice(-60).reverse()
+  const mets = live.last?.metrics || []
+  const th = 'px-2 py-1.5 font-medium text-ink-3 text-right whitespace-nowrap'
+  return (
+    <Card className="min-w-0">
+      <CardHead fig={<Table2 size={12} />} title="Per-window metrics" note="Every window as it was scored, newest first (last 60 here; the CSV has the whole replay). z is the robust z-score against the trailing baseline." />
+      <div className="max-h-[420px] overflow-auto">
+        <table className="w-full text-[11.5px] border-collapse">
+          <thead className="sticky top-0 bg-sheet z-10 border-b border-rule">
+            <tr>
+              <th className={clsx(th, 'text-left')}>Window (log time)</th>
+              <th className={th}>Lines</th><th className={th}>Errors</th><th className={th}>Err %</th><th className={th}>Warn</th>
+              <th className={th}>Types</th><th className={th}>New</th>
+              <th className={th}>z err</th><th className={th}>z warn</th><th className={th}>z vol</th>
+              {mets.map((m) => <th key={m.id} className={th} title={m.name}>{m.id} p95</th>)}
+              {live.has_risk && <th className={th}>Risk</th>}
+              <th className={th}>Proc ms</th><th className={clsx(th, 'text-left')}>Fired</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((w) => <WindowRow key={w.i} w={w} nmet={mets.length} hasRisk={live.has_risk} threshold={live.threshold} />)}
+          </tbody>
+        </table>
+      </div>
+    </Card>
   )
 }
 
@@ -202,9 +306,10 @@ export default function Detect({ ds }) {
         </Empty></Card>
       ) : (
         <>
+          <OpsStrip live={live} ds={ds} />
           <Card>
             <CardHead fig={<Radar size={12} className={running ? 'text-fault pulse-dot' : ''} />} title="The log as it arrives"
-              note={`Each bar is one ${live.window} window. ${live.batch_only?.length ? `${live.batch_only.map(pretty).join(' and ')} compare whole sessions, so they run in the full analysis only.` : ''}`}
+              note={`Each bar is one ${windowLabel(live.window)} window. ${live.batch_only?.length ? `${live.batch_only.map(pretty).join(' and ')} compare whole sessions, so they run in the full analysis only.` : ''}`}
               right={<span className="num text-[12px] text-ink-2">{last ? `${fmtInt(last.i + 1)} / ${fmtInt(last.of)} windows` : 'warming up…'}</span>} />
             <div className="px-5 pt-3 pb-4">
               <div className="h-1.5 rounded-full bg-ink/10 overflow-hidden mb-3"><div className="h-full bg-signal transition-[width] duration-300" style={{ width: `${pct}%` }} /></div>
@@ -250,11 +355,12 @@ export default function Detect({ ds }) {
                 </Card>
               )}
               <Card>
-                <CardHead fig={<ScrollText size={12} />} title="Log tail" note="Real lines from the windows as they arrive (errors first)." />
+                <CardHead fig={<ScrollText size={12} />} title="Log tail" note="Real lines from the windows as they arrive (errors first)."
+                  right={last && <a className="text-[12px] text-signal" href={`#/${ds}/logs?at=${encodeURIComponent(stamp(last.w))}`}>Full log →</a>} />
                 <div className="px-3 py-2 max-h-[300px] overflow-y-auto bg-ink rounded-b-[inherit]">
                   {live.lines.map((l, i) => (
                     <div key={`${l.line_id}-${i}`} className="font-mono text-[10.5px] leading-[1.55] text-[#d9f2ee] whitespace-nowrap overflow-hidden text-ellipsis">
-                      <span className="text-[#8fb3ad]">{l.ts.slice(5, 19).replace('T', ' ')}</span>{' '}
+                      <span className="text-[#8fb3ad]">{stamp(l.ts, true)}</span>{' '}
                       <span className={/ERR|FATAL|SEVERE|FAIL/i.test(l.level || '') ? 'text-[#ff8fae]' : /WARN/i.test(l.level || '') ? 'text-[#ffc46b]' : 'text-[#9ad7cf]'}>{l.level}</span>{' '}
                       <span className="text-[#c7c2ff]">{l.component}</span> {l.content}
                     </div>
@@ -263,6 +369,8 @@ export default function Detect({ ds }) {
               </Card>
             </div>
           </div>
+
+          <WindowTable live={live} />
 
           {selected && (
             <Card className="px-5 py-4">

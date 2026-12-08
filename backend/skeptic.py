@@ -85,7 +85,8 @@ def review(ds: str) -> dict:
         else:
             if a["detector"] == "volume_spike":
                 s, e = a["i_start"], a["i_end"]
-                lo = max(0, s - 48)
+                from .sentinel import baseline_windows
+                lo = max(0, s - baseline_windows(ds))
                 base = err[lo:s].sum() / max(1.0, n[lo:s].sum())
                 now = err[s:e + 1].sum() / max(1.0, n[s:e + 1].sum())
                 if now <= 1.5 * base + 1e-3:
@@ -145,10 +146,10 @@ def _score(ds: str, anomalies: list[dict]) -> dict | None:
 
     up = [a for a in anomalies if a["skeptic"]["verdict"] == "upheld"]
     dis = [a for a in anomalies if a["skeptic"]["verdict"] == "dismissed"]
-    from .sentinel import _incident_scores
-    win = pd.read_parquet(out / "windows.parquet", columns=["lab_lines"])
+    from .sentinel import _incident_scores, label_episodes
+    win = pd.read_parquet(out / "windows.parquet", columns=["w", "lab_lines"])
     lab = win["lab_lines"].to_numpy() > 0
-    after = _incident_scores(up, lab, len(win), DATASETS[ds]["window_s"])
+    after = _incident_scores(up, lab, len(win), DATASETS[ds]["window_s"], eps=label_episodes(ds, win))
     sk = {
         "upheld": len(up), "dismissed": len(dis),
         "real_share_upheld": round(sum(map(real, up)) / len(up), 3) if up else None,

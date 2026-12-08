@@ -10,8 +10,9 @@ import Landing from './views/Landing'
 import Analysis from './views/Analysis'
 import Detect from './views/Detect'
 import Evidence from './views/Evidence'
+import Logs from './views/Logs'
 
-const VIEWS = { overview: Overview, analysis: Analysis, live: LiveRun, detect: Detect, evidence: Evidence,
+const VIEWS = { overview: Overview, analysis: Analysis, live: LiveRun, detect: Detect, evidence: Evidence, logs: Logs,
   anomalies: Evidence, templates: Evidence }
 
 export default function App() {

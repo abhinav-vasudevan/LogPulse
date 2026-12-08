@@ -3,7 +3,7 @@ import clsx from 'clsx'
 import { ArrowLeft, ArrowRight, Crosshair, GitBranch, History, Lightbulb, MapPin, Microscope, Scale, Search, TriangleAlert } from 'lucide-react'
 import { Card, CardHead, Cite, Empty, Linked, Reading, SEVERITY_TONE, Tag } from '../components/ui'
 import { SEV_COLOR, INK, compact } from '../components/charts'
-import { fmtInt, fmtNum, fmtTime, go, useData, useRoute } from '../lib/hooks'
+import { fmtInt, fmtNum, go, stamp, useData, useRoute } from '../lib/hooks'
 
 const pretty = (s) => (s || '').replace(/_/g, ' ')
 const human = (s) => {
@@ -183,7 +183,7 @@ function Incident({ ds, id }) {
   return (
     <div>
       <Head id={inc.id} title={inc.title} severity={inc.severity}
-        sub={<>{fmtTime(inc.start)} to {fmtTime(inc.end)} · {inc.anomalies.length} anomal{inc.anomalies.length === 1 ? 'y' : 'ies'} · {inc.components.join(', ') || 'no component'}</>} />
+        sub={<>{stamp(inc.start)} to {stamp(inc.end)} · {inc.anomalies.length} anomal{inc.anomalies.length === 1 ? 'y' : 'ies'} · {inc.components.join(', ') || 'no component'}</>} />
       <Section icon={Crosshair} title="Root cause: the first domino"
         note="The earliest anomaly in the incident; everything after it is linked to it in time and by something concrete.">
         <div className="flex flex-wrap items-center gap-2 text-[13px]">
@@ -217,7 +217,7 @@ function Incident({ ds, id }) {
                 <tr key={m.id} className="border-t border-rule cursor-pointer hover:bg-ink/[0.03]" onClick={() => go(ds, 'evidence', { focus: m.id })}>
                   <td className="py-2 pr-3"><Cite id={m.id} ds={ds} /></td>
                   <td className="pr-3"><Tag tone={SEVERITY_TONE[m.severity]} className="h-[19px] mr-1.5">{m.severity}</Tag>{m.title}</td>
-                  <td className="pr-3 num text-ink-2">{fmtTime(m.start)}</td>
+                  <td className="pr-3 num text-ink-2">{stamp(m.start)}</td>
                   <td className="pr-3 num">{fmtNum(m.value)} <span className="text-ink-3">vs {fmtNum(m.baseline)}</span></td>
                   <td className="pr-3 num">{m.z}</td>
                   <td className="num text-ink-2">{m.history?.count ?? 0}×</td>
@@ -281,14 +281,17 @@ function Anomaly({ ds, id }) {
 
       <Section icon={MapPin} title="Where and when">
         <div className="grid sm:grid-cols-2 gap-x-8 gap-y-1.5">
-          <Reading label="Log time (window start)" value={fmtTime(a.start)} />
-          <Reading label="Window end" value={fmtTime(a.end)} />
-          <Reading label="Peak window" value={fmtTime(a.peak)} />
+          <Reading label="Log time (window start)" value={stamp(a.start)} />
+          <Reading label="Window end" value={stamp(a.end)} />
+          <Reading label="Peak window" value={stamp(a.peak)} />
           <Reading label="Window size" value={a.how.window} />
           <Reading label="Windows flagged" value={a.i_end - a.i_start + 1} />
           <Reading label="Component" value={comps.join(', ') || '—'} />
           {a.session_count > 0 && <Reading label="Sessions flagged" value={fmtInt(a.session_count)} />}
         </div>
+        <a className="mt-2 inline-flex items-center gap-1 text-[12.5px] text-signal" href={`#/${ds}/logs?at=${encodeURIComponent(stamp(a.start))}${['error_spike', 'warn_spike'].includes(a.detector) ? '&level=problems' : ''}`}>
+          Open the full log at {stamp(a.start)} <ArrowRight size={13} />
+        </a>
         {a.sessions?.length > 0 && (
           <p className="mt-2 text-[12px] text-ink-2">Flagged sessions: <span className="num">{a.sessions.slice(0, 5).join(', ')}</span>{a.sessions.length > 5 ? ' …' : ''}</p>
         )}
@@ -346,7 +349,7 @@ function Anomaly({ ds, id }) {
               <li key={r.id} className="flex flex-wrap items-center gap-1.5 text-[12.5px]">
                 {r.later ? <><span className="text-ink-3 w-12">led to</span><Cite id={r.id} ds={ds} /></> : <><span className="text-ink-3 w-12">after</span><Cite id={r.id} ds={ds} /></>}
                 <span className="font-medium">{r.title}</span>
-                <span className="num text-ink-3">{fmtTime(r.start)}</span>
+                <span className="num text-ink-3">{stamp(r.start)}</span>
                 <Tag className="h-[19px]" style={{ color: KIND_COLOR[r.kind] }}>{KIND[r.kind]}</Tag>
                 <span className="text-ink-2">{r.reason}</span>
               </li>
@@ -366,7 +369,7 @@ function Anomaly({ ds, id }) {
               {a.history.recent.map((h) => (
                 <li key={h.id} className="flex flex-wrap items-center gap-1.5 text-[12.5px]">
                   <Cite id={h.id} ds={ds} /><span className="font-medium">{h.title}</span>
-                  <span className="num text-ink-3">{fmtTime(h.start)} · {h.ago} earlier</span>
+                  <span className="num text-ink-3">{stamp(h.start)} · {h.ago} earlier</span>
                   <span className="text-ink-2">· {h.reason}</span>
                   {h.incident && <>in <Cite id={h.incident} ds={ds} /></>}
                 </li>
@@ -454,7 +457,7 @@ export function LiveAlertBody({ a, ds }) {
     <div>
       <Head id={a.id} title={a.title} severity={a.severity}
         extra={a.anomaly && <span className="text-[12px] text-ink-3">full analysis: <Cite id={a.anomaly} ds={ds} />{a.incident && <> in <Cite id={a.incident} ds={ds} /></>}</span>}
-        sub={<>Detected live by <b>{pretty(a.detector)}</b> at {new Date(a.detected_at * 1000).toLocaleTimeString('en-GB')} while replaying the log window of {fmtTime(a.start)}</>} />
+        sub={<>Detected live by <b>{pretty(a.detector)}</b> at log time <span className="num">{stamp(a.detected_log_ts || a.end)}</span> (wall clock {new Date(a.detected_at * 1000).toLocaleTimeString('en-GB')}) for the window starting <span className="num">{stamp(a.start)}</span>{a.status === 'resolved' && <> · resolved <span className="num">{stamp(a.resolved_at)}</span></>}</>} />
       <Section icon={Scale} title="How">
         <p className="text-[12.5px]"><span className="text-ink-3">Rule:</span> {a.rule}.</p>
         <p className="text-[12.5px] mt-1">Measured <b className="num">{fmtNum(a.value)}</b>{a.baseline != null && <> vs baseline <b className="num">{fmtNum(a.baseline)}</b></>}{a.ratio != null && <> ({a.ratio}×)</>} · z <b className="num">{a.z}</b></p>
@@ -462,6 +465,9 @@ export function LiveAlertBody({ a, ds }) {
       <Section icon={MapPin} title="Where">
         <p className="text-[12.5px]">{a.components.join(', ') || '—'} · {a.templates.map((t) => <Cite key={t.id} id={`T${t.id}`} ds={ds} className="mr-1" />)}</p>
         <div className="mt-2"><LogLines lines={a.lines} highlight={a.template_ids[0]} /></div>
+        <a className="mt-2 inline-flex items-center gap-1 text-[12.5px] text-signal" href={`#/${ds}/logs?at=${encodeURIComponent(stamp(a.start))}`}>
+          Open the full log at {stamp(a.start)} <ArrowRight size={13} />
+        </a>
       </Section>
       <Section icon={GitBranch} title="Correlated with earlier alerts">
         {a.links?.length ? a.links.map((l) => (
@@ -501,7 +507,7 @@ function IncidentList({ ds, focus }) {
               <span className="flex items-center gap-2">
                 <span className="w-2 h-2 rounded-full flex-none" style={{ background: SEV_COLOR[i.severity] }} />
                 <span className="num text-[12px] font-semibold">{i.id}</span>
-                <span className={clsx('text-[11px] num', focus === i.id ? 'text-paper/60' : 'text-ink-3')}>{fmtTime(i.start)}</span>
+                <span className={clsx('text-[11px] num', focus === i.id ? 'text-paper/60' : 'text-ink-3')}>{stamp(i.start)}</span>
               </span>
               <span className="block text-[12.5px] leading-snug mt-0.5">{i.title}</span>
               <span className={clsx('block text-[11px]', focus === i.id ? 'text-paper/60' : 'text-ink-3')}>

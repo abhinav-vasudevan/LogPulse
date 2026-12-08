@@ -1,5 +1,5 @@
 import clsx from 'clsx'
-import { ChartColumn, FileSearch, LayoutDashboard, Radar, Radio, ShieldCheck } from 'lucide-react'
+import { ChartColumn, FileSearch, LayoutDashboard, Radar, Radio, ScrollText, ShieldCheck } from 'lucide-react'
 import { Wordmark } from './ui'
 import { useStore } from '../store/useStore'
 import { fmtInt } from '../lib/hooks'
@@ -10,6 +10,7 @@ export const NAV = [
   { id: 'live', label: 'Live run', icon: Radio },
   { id: 'detect', label: 'Live detection', icon: Radar },
   { id: 'evidence', label: 'Incidents & evidence', icon: FileSearch },
+  { id: 'logs', label: 'Full log', icon: ScrollText },
 ]
 
 function DatasetPicker({ current, view }) {

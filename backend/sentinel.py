@@ -26,7 +26,7 @@ from scipy import sparse
 from scipy.stats import poisson
 from sklearn.feature_extraction.text import TfidfTransformer
 
-from .config import DATASETS, events_glob, processed_dir
+from .config import DATASETS, events_glob, processed_dir, span_windows
 
 K = 48          # trailing windows in the baseline
 MIN_P = 8       # windows needed before a baseline counts
@@ -45,7 +45,13 @@ def _load(ds: str, stamp: float) -> dict:
     mat = tw.pivot_table(index="w", columns="template_id", values="n", fill_value=0, aggfunc="sum")
     mat = mat.reindex(win["w"], fill_value=0)
     return {"win": win, "mat": mat, "metrics": metrics, "templates": templates,
-            "wsec": DATASETS[ds]["window_s"]}
+            "wsec": DATASETS[ds]["window_s"], "K": baseline_windows(ds),
+            # flags closer than this are one alarm (default: bridge one quiet window)
+            "merge": max(1, span_windows(ds, "merge_s", 2) - 1)}
+
+
+def baseline_windows(ds: str) -> int:
+    return span_windows(ds, "baseline_s", K)
 
 
 def load(ds: str) -> dict:
@@ -55,11 +61,11 @@ def load(ds: str) -> dict:
 
 # ---------------------------------------------------------------- helpers
 
-def robust_z(x: np.ndarray, floor: float) -> tuple[np.ndarray, np.ndarray]:
+def robust_z(x: np.ndarray, floor: float, k: int = K) -> tuple[np.ndarray, np.ndarray]:
     s = pd.Series(x, dtype="float64")
     hist = s.shift(1)
-    med = hist.rolling(K, min_periods=MIN_P).median()
-    mad = hist.rolling(K, min_periods=MIN_P).apply(lambda a: np.median(np.abs(a - np.median(a))), raw=True)
+    med = hist.rolling(k, min_periods=MIN_P).median()
+    mad = hist.rolling(k, min_periods=MIN_P).apply(lambda a: np.median(np.abs(a - np.median(a))), raw=True)
     scale = np.maximum(1.4826 * mad.to_numpy(), floor)
     z = (s.to_numpy() - med.to_numpy()) / scale
     return np.nan_to_num(z, nan=0.0), med.to_numpy()
@@ -88,7 +94,7 @@ def _ts(x) -> str:
 def _top_templates(d: dict, s: int, e: int, k: int = 4) -> list[dict]:
     mat = d["mat"]
     ep = mat.iloc[s:e + 1].sum(axis=0)
-    lo = max(0, s - K)
+    lo = max(0, s - d.get("K", K))
     base = mat.iloc[lo:s].mean(axis=0) if s > lo else mat.iloc[: e + 1].mean(axis=0) * 0
     width = e - s + 1
     excess = ep - base * width
@@ -143,11 +149,11 @@ def _candidate(d, det: str, title: str, s: int, e: int, peak: int, value, baseli
 
 def _rate_detector(d: dict, col: str, det: str, label: str, min_abs: int) -> list[dict]:
     x = d["win"][col].to_numpy(dtype="float64")
-    z, med = robust_z(np.log1p(x), floor=0.25)
+    z, med = robust_z(np.log1p(x), floor=0.25, k=d["K"])
     base = np.expm1(med)
     flags = (z >= Z_FLAG) & (x >= min_abs) & (x >= 2 * np.nan_to_num(base, nan=0) + 1)
     out = []
-    for s, e in episodes(flags):
+    for s, e in episodes(flags, gap=d.get("merge", 1)):
         seg = z[s:e + 1]
         p = s + int(np.argmax(seg))
         out.append(_candidate(d, det, f"{label} spike", s, e, p, x[p], base[p], z[p],
@@ -180,7 +186,7 @@ def det_metric_shift(ds: str) -> list[dict]:
             continue
         xf = pd.Series(x).ffill().bfill().to_numpy()
         floor = max(1e-6, 0.05 * float(np.nanmedian(x)))
-        z, med = robust_z(xf, floor=floor)
+        z, med = robust_z(xf, floor=floor, k=d["K"])
         flags = valid & (z >= Z_FLAG) & (xf >= 1.5 * np.nan_to_num(med, nan=np.inf))
         for s, e in episodes(flags):
             p = s + int(np.argmax(z[s:e + 1]))
@@ -193,7 +199,7 @@ def det_metric_shift(ds: str) -> list[dict]:
 def det_template_burst(ds: str) -> list[dict]:
     d = load(ds)
     mat = d["mat"].to_numpy(dtype="float64")
-    lam = pd.DataFrame(mat).shift(1).rolling(K, min_periods=MIN_P).mean().to_numpy()
+    lam = pd.DataFrame(mat).shift(1).rolling(d["K"], min_periods=MIN_P).mean().to_numpy()
     lam = np.nan_to_num(lam, nan=np.nan)
     ok = ~np.isnan(lam)
     lam_f = np.where(ok, lam, 0.0)
@@ -208,7 +214,7 @@ def det_template_burst(ds: str) -> list[dict]:
     flags[rows] = True
     tids = d["mat"].columns.to_numpy()
     out = []
-    for s, e in episodes(flags, gap=0):
+    for s, e in episodes(flags, gap=max(0, d.get("merge", 1) - 1)):
         sel = (rows >= s) & (rows <= e)
         r, c = rows[sel], cols[sel]
         ratio = mat[r, c] / (lam_f[r, c] + 0.5)
@@ -512,11 +518,36 @@ def _session_scores(ds: str) -> dict | None:
     return res
 
 
-def _incident_scores(ranked: list[dict], lab: np.ndarray, n: int, wsec: int) -> dict:
+def label_episodes(ds: str, win: pd.DataFrame) -> list[tuple[int, int]]:
+    """Labelled windows merged into alert episodes. With `episode_bridge_s` set, two
+    labelled windows less than that many seconds apart (by clock time, not by window
+    count, since silent periods have no windows) are one episode; otherwise one
+    unlabelled window is bridged."""
+    lab = win["lab_lines"].to_numpy() > 0
+    bridge = DATASETS[ds].get("episode_bridge_s")
+    if not bridge:
+        return episodes(lab, gap=1)
+    idx = np.flatnonzero(lab)
+    if not len(idx):
+        return []
+    t = win["w"].to_numpy().astype("datetime64[s]").astype(np.int64)
+    runs, s0, e0 = [], idx[0], idx[0]
+    for i in idx[1:]:
+        if t[i] - t[e0] <= bridge:
+            e0 = i
+        else:
+            runs.append((s0, e0))
+            s0 = e0 = i
+    runs.append((s0, e0))
+    return runs
+
+
+def _incident_scores(ranked: list[dict], lab: np.ndarray, n: int, wsec: int, gap: int = 1,
+                     eps: list | None = None) -> dict:
     """Incident level: a labelled episode is a run of labelled windows. It is caught
     if any anomaly overlaps it (or starts one window before). An anomaly that touches
     no episode is a false alarm."""
-    eps = episodes(lab, gap=1)
+    eps = eps if eps is not None else episodes(lab, gap=gap)
     hit = np.zeros(len(eps), dtype=bool)
     false_alarms = 0
     for c in ranked:
@@ -539,9 +570,10 @@ def _incident_scores(ranked: list[dict], lab: np.ndarray, n: int, wsec: int) -> 
             "f1": round(2 * p * r / (p + r), 3) if p and r else None}
 
 
-def triage(ds: str, candidates: list[dict], horizon_windows: int = 12) -> dict:
+def triage(ds: str, candidates: list[dict], horizon_windows: int | None = None) -> dict:
     """Rank candidates, mark corroboration, join labels for scoring, persist."""
     d = load(ds)
+    horizon_windows = horizon_windows or span_windows(ds, "horizon_s", 12)
     win = d["win"]
     lab = win["lab_lines"].to_numpy() > 0
     wsec = DATASETS[ds]["window_s"]
@@ -618,7 +650,7 @@ def triage(ds: str, candidates: list[dict], horizon_windows: int = 12) -> dict:
         "note": "Labels are joined after detection for scoring only; no detector reads them.",
     }
     evaluation["window_level"] = {"overall": evaluation.pop("overall"), "detectors": evaluation.pop("detectors")}
-    evaluation["incidents"] = _incident_scores(ranked, lab, n, wsec)
+    evaluation["incidents"] = _incident_scores(ranked, lab, n, wsec, eps=label_episodes(ds, win))
     sess = _session_scores(ds)
     if sess:
         evaluation["sessions"] = sess

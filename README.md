@@ -38,10 +38,10 @@ Tested on three real public systems from [Loghub](https://github.com/logpai/logh
 | System | Logs | Result |
 |---|---|---|
 | OpenStack (cloud) | 207,812 lines | Found all **4 of 4** broken virtual machines |
-| BGL (supercomputer, 7 months) | 4.7 M lines | Caught **95%** of alert episodes (330 of 348) |
+| BGL (supercomputer, 7 months) | 4.7 M lines | Caught **94%** of alert episodes (404 of 428), precision 0.67, F1 0.78, on 5-minute windows |
 | HDFS (file system) | 11.2 M lines | **F1 0.80**, with no training on labels |
 
-Warnings come early. On BGL they arrive about 6 hours ahead of the failure (median).
+Warnings come early. On BGL the Oracle warned of 52 of 116 failure onsets in the unseen last 30% of time, a median of 2.4 hours ahead (test AUC 0.70).
 
 ![Analysis: every number, drawn from the saved run](docs/screenshots/analysis.jpg)
 

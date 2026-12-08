@@ -23,7 +23,7 @@ from collections import Counter
 
 import pandas as pd
 
-from .config import DATASETS, processed_dir
+from .config import DATASETS, processed_dir, span_windows
 
 GAP = 2          # windows between linked anomalies
 MAX_SPAN = 24    # windows an incident may cover, root to last member
@@ -80,6 +80,8 @@ def correlate(ds: str) -> dict:
     anomalies = json.loads((out / "anomalies.json").read_text(encoding="utf-8"))
     templates = {t["id"]: t for t in json.loads((out / "templates.json").read_text(encoding="utf-8"))}
     wsec = DATASETS[ds]["window_s"]
+    gap_w = span_windows(ds, "corr_gap_s", GAP)
+    span_w = span_windows(ds, "corr_span_s", MAX_SPAN)
 
     up = [a for a in anomalies if a.get("skeptic", {}).get("verdict", "upheld") == "upheld"]
     up.sort(key=lambda a: (a["i_start"], -a["z"]))
@@ -104,7 +106,7 @@ def correlate(ds: str) -> dict:
         ri, rj = find(i), find(j)
         if ri == rj:
             return
-        if max(hi[ri], hi[rj]) - min(lo[ri], lo[rj]) > MAX_SPAN:
+        if max(hi[ri], hi[rj]) - min(lo[ri], lo[rj]) > span_w:
             return  # would make the incident too long to be one event
         parent[rj] = ri
         lo[ri], hi[ri] = min(lo[ri], lo[rj]), max(hi[ri], hi[rj])
@@ -126,7 +128,7 @@ def correlate(ds: str) -> dict:
                 union(i, j, why)
         for j in range(i + 1, len(up)):
             b = up[j]
-            if b["i_start"] - a["i_end"] > GAP:
+            if b["i_start"] - a["i_end"] > gap_w:
                 break  # sorted by start: nothing later can be close
             if comps[i] & comps[j]:
                 c = sorted(comps[i] & comps[j])[0]

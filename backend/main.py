@@ -193,6 +193,16 @@ def live_speed(ds: str, speed: float = Query(..., ge=0.5, le=60)):
     return live.set_speed(_ds(ds), speed)
 
 
+@app.get("/api/datasets/{ds}/live/export")
+def live_export(ds: str, kind: str = Query("windows", pattern="^(windows|alerts)$")):
+    text = live.export_csv(_ds(ds), kind)
+    if text is None:
+        raise HTTPException(404, "No live replay yet: start live detection first")
+    from fastapi.responses import Response
+    return Response(text, media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{ds}_live_{kind}.csv"'})
+
+
 @app.get("/api/datasets/{ds}/live/alerts/{aid}")
 def live_alert(ds: str, aid: str):
     a = live.alert(_ds(ds), aid)
@@ -287,6 +297,14 @@ def brief(ds: str):
 @app.get("/api/datasets/{ds}/terrain")
 def terrain(ds: str, cols: int = Query(72, ge=12, le=200), rows: int = Query(8, ge=2, le=14)):
     return store.terrain(_ds(ds), cols, rows)
+
+
+@app.get("/api/datasets/{ds}/log")
+def log(ds: str, at: str | None = None, after: int | None = None, before: int | None = None,
+        level: str | None = None, component: str | None = None, q: str | None = None,
+        limit: int = Query(200, le=500)):
+    return {**store.log_page(_ds(ds), at, after, before, level, component, q, limit),
+            "components": store.components_list(ds)}
 
 
 @app.get("/api/datasets/{ds}/lines")

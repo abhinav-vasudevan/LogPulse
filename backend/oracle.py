@@ -30,10 +30,10 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from . import online, sentinel
-from .config import DATASETS, processed_dir
+from .config import DATASETS, episode_gap, processed_dir
 
 HORIZON_S = {"bgl": 3 * 3600, "openstack": 10 * 60, "hdfs": 30 * 60}
-LOOK = 6  # windows of recent history in the features
+LOOK_S = {"bgl": 6 * 3600}  # recent history in the features; default 6 windows
 
 FEATURES = (
     ["z_" + d for d in ("error_spike", "warn_spike", "volume_spike")]
@@ -52,7 +52,7 @@ NICE = {
 }
 for _d in online.LIVE_DETECTORS:
     NICE["now_" + _d] = f"{_d.replace('_', ' ')} firing now"
-    NICE["recent_" + _d] = f"{_d.replace('_', ' ')} in the last {LOOK} windows"
+    NICE["recent_" + _d] = f"{_d.replace('_', ' ')} recently"
 
 
 def horizon_windows(ds: str) -> int:
@@ -79,7 +79,13 @@ def _history_feats(active: np.ndarray, wsec: int) -> np.ndarray:
     return np.column_stack([since, np.log1p(ev_day), np.log1p(ev_week)])
 
 
-def features(win: pd.DataFrame, F: np.ndarray, zs: list[dict], active: np.ndarray | None = None) -> np.ndarray:
+def look_windows(ds: str) -> int:
+    w = DATASETS[ds]["window_s"]
+    return max(1, round(LOOK_S.get(ds, 6 * w) / w))
+
+
+def features(win: pd.DataFrame, F: np.ndarray, zs: list[dict], active: np.ndarray | None = None,
+             LOOK: int = 6) -> np.ndarray:
     """One row per window; row t uses windows <= t only."""
     n = len(win)
     Z = np.array([[z.get(d, 0.0) for d in ("error_spike", "warn_spike", "volume_spike")] for z in zs])
@@ -102,6 +108,14 @@ def features(win: pd.DataFrame, F: np.ndarray, zs: list[dict], active: np.ndarra
                       err_day, hist])
 
 
+def _bridge(flags: np.ndarray, gap: int) -> np.ndarray:
+    """Fill short gaps between flagged windows, so one episode has one onset."""
+    out = flags.copy()
+    for s_, e_ in sentinel.episodes(flags, gap=gap):
+        out[s_:e_ + 1] = True
+    return out
+
+
 def _onsets(active: np.ndarray) -> np.ndarray:
     prev = np.concatenate([[False], active[:-1]])
     return active & ~prev
@@ -109,7 +123,9 @@ def _onsets(active: np.ndarray) -> np.ndarray:
 
 def _target(ds: str, win: pd.DataFrame, H: int) -> tuple[np.ndarray, np.ndarray, str, str]:
     """y[t] = an event starts in (t, t+H]; `active` = an event is going on at t."""
-    lab = win["lab_lines"].to_numpy() > 0
+    lab = np.zeros(len(win), dtype=bool)
+    for s_, e_ in sentinel.label_episodes(ds, win):
+        lab[s_:e_ + 1] = True
     on_lab = _onsets(lab)
     n = len(win)
     split = int(0.7 * n)
@@ -154,7 +170,7 @@ def train(ds: str) -> dict:
     H = horizon_windows(ds)
     F, zs = online.replay_flags(ds)
     y, active, kind, what = _target(ds, win, H)
-    X = features(win, F, zs, active)
+    X = features(win, F, zs, active, look_windows(ds))
     ok = ~active  # predict onsets: skip windows where the event is already happening
     a, b = int(0.6 * n), int(0.7 * n)
     tr, va, te = np.arange(n) < a, (np.arange(n) >= a) & (np.arange(n) < b), np.arange(n) >= b

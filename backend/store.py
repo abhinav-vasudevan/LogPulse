@@ -246,6 +246,67 @@ def lines(ds: str, ids: list[int] | None = None, start: str | None = None, end: 
     return records(duckdb.connect().execute(sql, params).fetchdf())
 
 
+def log_page(ds: str, at: str | None = None, after: int | None = None, before: int | None = None,
+             level: str | None = None, component: str | None = None, q: str | None = None,
+             limit: int = 200) -> dict:
+    """The raw log, page by page, in file order, with exact timestamps. Lines that are
+    evidence of an anomaly (inside its window and one of its messages, or an error
+    line inside an error spike) carry that anomaly's id."""
+    ev = f"read_parquet('{events_glob(ds)}')"
+    where, params = [], []
+    if level == "errors":
+        where.append("is_error")
+    elif level == "problems":
+        where.append("(is_error or is_warn)")
+    if component:
+        where.append("component = ?")
+        params.append(component)
+    if q:
+        where.append("content ilike ?")
+        params.append(f"%{q}%")
+    con = duckdb.connect()
+    base = list(where)
+    bparams = list(params)
+    if after is not None:
+        where.append(f"line_id > {int(after)}")
+    elif before is not None:
+        where.append(f"line_id < {int(before)}")
+    elif at:
+        where.append("ts >= ?::timestamp")
+        params.append(at)
+    order = "line_id desc" if before is not None and after is None else "line_id"
+    limit = max(1, min(int(limit), 500))
+    sql = (f"select line_id, ts, component, host, level, session_id, template_id, is_error, is_warn, content "
+           f"from {ev}{' where ' + ' and '.join(where) if where else ''} order by {order} limit {limit}")
+    df = con.execute(sql, params).fetchdf()
+    if order.endswith("desc"):
+        df = df.iloc[::-1]
+    rows = records(df)
+    total = con.execute(f"select count(*) from {ev}{' where ' + ' and '.join(base) if base else ''}", bparams).fetchone()[0]
+    # tag evidence
+    anoms = []
+    for a in _read(ds, "anomalies.json") or []:
+        anoms.append((pd.Timestamp(a["start"]), pd.Timestamp(a["end"]), a["id"], a["detector"], a["severity"],
+                      {t["id"] for t in a.get("templates", [])[:3]}, set(a.get("sessions") or [])))
+    for r in rows:
+        ts = pd.Timestamp(r["ts"])
+        tags = []
+        for st, en, aid, det, sev, tids, sess in anoms:
+            if st <= ts < en and (r["template_id"] in tids or (det in ("error_spike", "warn_spike") and (r["is_error"] or r["is_warn"]))
+                                  or (r.get("session_id") and r["session_id"] in sess)):
+                tags.append({"id": aid, "severity": sev, "detector": det})
+        r["anomalies"] = sorted(tags, key=lambda x: {"high": 0, "medium": 1, "low": 2}[x["severity"]])[:3]
+        r["ts"] = ts.isoformat(timespec="milliseconds") if ts.microsecond else ts.isoformat()
+    first = con.execute(f"select min(ts), max(ts) from {ev}").fetchone()
+    return {"lines": rows, "total": int(total), "first_ts": str(first[0]), "last_ts": str(first[1]),
+            "next": rows[-1]["line_id"] if rows else None, "prev": rows[0]["line_id"] if rows else None}
+
+
+def components_list(ds: str) -> list[str]:
+    prof = profile(ds) or {}
+    return [c["component"] for c in prof.get("components", [])][:40]
+
+
 def anomaly_lines(ds: str, aid: str, limit: int = 12) -> list[dict]:
     """Representative raw lines for an anomaly: its evidence templates inside its window,
     errors first; for session anomalies, the flagged sessions' own lines."""
