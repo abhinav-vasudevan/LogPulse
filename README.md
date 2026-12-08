@@ -11,7 +11,9 @@
 3. **Finds** anomalies with 8 detectors running in parallel.
 4. **Challenges** each alarm: a Skeptic agent tries to prove it harmless first.
 5. **Connects** the survivors into incidents and finds the first domino (root cause).
-6. **Explains** it all in plain English, and a checker removes any sentence that doesn't cite real evidence.
+6. **Predicts** whether a failure is coming, trained on early history and tested on later history it never saw.
+7. **Recommends** an action for each top incident; a person approves it, or rejects it with a note and the agents rethink.
+8. **Explains** it all in plain English, and a checker removes any sentence that doesn't cite real evidence.
 
 ![Early warnings: anomalies light up before failures](docs/screenshots/home-early-warnings.jpg)
 
@@ -22,6 +24,12 @@ Press **Run agents** to see which agent is working, what each one hands to the n
 ![Live run: the agent graph](docs/screenshots/live-run.jpg)
 
 ![Live run: the model's output, token count and cost](docs/screenshots/live-model-output.jpg)
+
+## Live detection and evidence
+
+**Live detection** replays a log window by window as if it were arriving now. Each detector judges a window the moment it arrives, using only earlier windows. Every alert shows when it fired, how (the rule, the value vs normal, the z-score), where (component, message, raw lines) and which earlier alerts it links to.
+
+Every id in the app (A-0001 anomaly, I-001 incident, T41 message, M2 metric) is a link. It opens the evidence: the exact rule and numbers, a chart of the flagged windows, the raw log lines, and the incident's correlation path, with the reason for each link.
 
 ## Results
 
@@ -46,9 +54,10 @@ Warnings come early. On BGL they arrive about 6 hours ahead of the failure (medi
 | Sentinel | Runs 8 detectors and ranks what they find |
 | Skeptic | Argues each anomaly is harmless; only the ones that survive become incidents |
 | Correlator | Groups anomalies into incidents and finds the root cause |
+| Oracle | Forecasts whether a failure starts in the next few hours, from past-only signals |
 | Verifier | Plain code, not AI: rejects any sentence that doesn't cite real evidence |
-
-Coming next: **Oracle** (predicts failures), **Advisor** (recommends fixes) and a human approval step.
+| Advisor | Recommends an action per incident; every recommendation cites evidence and is checked |
+| Human reviewer | The run pauses until a person approves, or rejects with a note |
 
 ## Run it
 

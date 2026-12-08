@@ -18,3 +18,8 @@ export async function api(path, opts = {}) {
 
 export const runDataset = (ds) => api(`/datasets/${ds}/run`, { method: 'POST' })
 export const stopDataset = (ds) => api(`/datasets/${ds}/stop`, { method: 'POST' })
+export const submitReview = (ds, approve, note) =>
+  api(`/datasets/${ds}/review`, { method: 'POST', body: JSON.stringify({ approve, note }) })
+export const liveStart = (ds, start, speed) => api(`/datasets/${ds}/live/start?start=${start}&speed=${speed}`, { method: 'POST' })
+export const liveStop = (ds) => api(`/datasets/${ds}/live/stop`, { method: 'POST' })
+export const liveSpeed = (ds, speed) => api(`/datasets/${ds}/live/speed?speed=${speed}`, { method: 'POST' })

@@ -37,6 +37,44 @@ def _components(a: dict, templates: dict, skip: set[str] = frozenset()) -> set[s
     return out - skip
 
 
+def _human(seconds: float) -> str:
+    s = int(seconds)
+    if s < 3600:
+        return f"{max(1, s // 60)} min"
+    if s < 86400:
+        return f"{s / 3600:.0f} h"
+    return f"{s / 86400:.1f} days"
+
+
+def _history(anomalies: list[dict], wsec: int, k: int = 4) -> dict[str, list]:
+    """Has this happened before? For every anomaly, the most recent EARLIER anomalies
+    with the same signature: same detector on the same metric, or the same lead message."""
+    by_sig: dict[tuple, list[dict]] = {}
+    for a in sorted(anomalies, key=lambda x: x["i_start"]):
+        sigs = {("metric", a["detector"], str(a.get("metric")))}
+        if a.get("templates"):
+            sigs.add(("template", a["templates"][0]["id"]))
+        a["_sigs"] = sigs
+        for sg in sigs:
+            by_sig.setdefault(sg, []).append(a)
+    out: dict[str, list] = {}
+    for a in anomalies:
+        prev: dict[str, dict] = {}
+        for sg in a.pop("_sigs"):
+            for b in by_sig[sg]:
+                if b["i_start"] >= a["i_start"]:
+                    break
+                why = (f"same detector on {a.get('metric')}" if sg[0] == "metric"
+                       else f"same lead message T{sg[1]}")
+                prev[b["id"]] = {"id": b["id"], "start": b["start"], "title": b["title"],
+                                 "severity": b["severity"], "reason": why,
+                                 "ago": _human((a["i_start"] - b["i_start"]) * wsec),
+                                 "incident": None}
+        items = sorted(prev.values(), key=lambda x: x["start"], reverse=True)
+        out[a["id"]] = {"count": len(items), "recent": items[:k]}
+    return out
+
+
 def correlate(ds: str) -> dict:
     out = processed_dir(ds)
     anomalies = json.loads((out / "anomalies.json").read_text(encoding="utf-8"))
@@ -73,19 +111,33 @@ def correlate(ds: str) -> dict:
         reasons[(min(i, j), max(i, j))] = why
 
     reasons: dict[tuple[int, int], str] = {}
+    pairs: list[tuple[int, int, str, str]] = []  # every concrete link found: (earlier, later, kind, reason)
+
+    def gap_text(i: int, j: int) -> str:
+        g = (up[j]["i_start"] - up[i]["i_end"]) * wsec
+        return "overlapping in time" if g <= 0 else f"{_human(g)} later"
+
     for i, a in enumerate(up):
         for p in a.get("precedes", []):
             j = idx.get(p["id"])
             if j is not None:
-                union(i, j, f"early signal, {p['lead']} ahead")
+                why = f"early signal: {a['title'].lower()} came {p['lead']} before it"
+                pairs.append((i, j, "early_signal", why))
+                union(i, j, why)
         for j in range(i + 1, len(up)):
             b = up[j]
             if b["i_start"] - a["i_end"] > GAP:
                 break  # sorted by start: nothing later can be close
             if comps[i] & comps[j]:
-                union(i, j, f"same component ({sorted(comps[i] & comps[j])[0]})")
+                c = sorted(comps[i] & comps[j])[0]
+                why = f"same component {c}, {gap_text(i, j)}"
+                pairs.append((i, j, "component", why))
+                union(i, j, why)
             elif tids[i] & tids[j]:
-                union(i, j, f"same message (T{sorted(tids[i] & tids[j])[0]})")
+                t = sorted(tids[i] & tids[j])[0]
+                why = f"same message T{t}, {gap_text(i, j)}"
+                pairs.append((i, j, "template", why))
+                union(i, j, why)
 
     groups: dict[int, list[int]] = {}
     for i in range(len(up)):
@@ -102,6 +154,17 @@ def correlate(ds: str) -> dict:
         top = max(items, key=lambda a: a["score"])
         root_t = root.get("templates", [{}])[0] if root.get("templates") else {}
         links = sorted({reasons[k] for k in reasons if k[0] in members and k[1] in members})
+        mset = set(members)
+        seen_e: set[tuple[str, str]] = set()
+        edges = []
+        for i, j, kind, why in pairs:
+            if i in mset and j in mset and find(i) == find(j):
+                a_id, b_id = up[i]["id"], up[j]["id"]
+                if (a_id, b_id) in seen_e:
+                    continue
+                seen_e.add((a_id, b_id))
+                edges.append({"from": a_id, "to": b_id, "kind": kind, "reason": why,
+                              "used": (min(i, j), max(i, j)) in reasons})
         incidents.append({
             "start": root["start"],
             "end": max(a["end"] for a in items),
@@ -120,6 +183,7 @@ def correlate(ds: str) -> dict:
             "lead_s": int((pd.Timestamp(high["start"]) - t0).total_seconds())
                       if high and high is not root else None,
             "links": links[:6],
+            "edges": edges[:40],
             "sessions": sum(a.get("session_count", 0) for a in items),
             "truth": {"overlaps_label": any(a["truth"]["overlaps_label"] for a in items)},
         })
@@ -128,8 +192,19 @@ def correlate(ds: str) -> dict:
     for k, inc in enumerate(incidents):
         inc["id"] = f"I-{k + 1:03d}"
     by_anom = {aid: inc["id"] for inc in incidents for aid in inc["anomalies"]}
+    related: dict[str, list] = {}
+    for inc in incidents:
+        for e in inc["edges"]:
+            related.setdefault(e["to"], []).append({"id": e["from"], "kind": e["kind"], "reason": e["reason"]})
+            related.setdefault(e["from"], []).append({"id": e["to"], "kind": e["kind"], "reason": e["reason"],
+                                                      "later": True})
+    hist = _history(anomalies, wsec)
     for a in anomalies:
         a["incident"] = by_anom.get(a["id"])
+        a["related"] = related.get(a["id"], [])[:8]
+        a["history"] = hist.get(a["id"], {"count": 0, "recent": []})
+        for h in a["history"]["recent"]:
+            h["incident"] = by_anom.get(h["id"])
     (out / "anomalies.json").write_text(json.dumps(anomalies, indent=1, default=str), encoding="utf-8")
     (out / "incidents.json").write_text(json.dumps(incidents, indent=1, default=str), encoding="utf-8")
 

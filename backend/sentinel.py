@@ -120,6 +120,12 @@ def _candidate(d, det: str, title: str, s: int, e: int, peak: int, value, baseli
         "z": round(float(min(z, 99.0)), 2),
         "templates": _top_templates(d, s, e),
     }
+    if det in ("error_spike", "warn_spike"):
+        # lead with the messages that are actually logged as errors (warnings): they are what was counted
+        key = "n_error" if det == "error_spike" else "n_warn"
+        tops = _top_templates(d, s, e, k=10)
+        tops.sort(key=lambda t: d["templates"].get(t["id"], {}).get(key, 0) == 0)
+        c["templates"] = tops[:4]
     if extra:
         c.update(extra)
     # a metric anomaly's first piece of evidence is the message the metric comes from

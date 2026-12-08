@@ -8,8 +8,11 @@ import Overview from './views/Overview'
 import LiveRun from './views/LiveRun'
 import Landing from './views/Landing'
 import Analysis from './views/Analysis'
+import Detect from './views/Detect'
+import Evidence from './views/Evidence'
 
-const VIEWS = { overview: Overview, analysis: Analysis, live: LiveRun }
+const VIEWS = { overview: Overview, analysis: Analysis, live: LiveRun, detect: Detect, evidence: Evidence,
+  anomalies: Evidence, templates: Evidence }
 
 export default function App() {
   const { ds, view } = useRoute()

@@ -1,7 +1,9 @@
 import { useState } from 'react'
 import clsx from 'clsx'
-import { CircleAlert, Play, ShieldCheck, TriangleAlert } from 'lucide-react'
-import { Button, Card, CardHead, Cite, Empty, Reading, Status, Tag } from '../components/ui'
+import { CircleAlert, Gauge, Lightbulb, Play, ShieldCheck, TriangleAlert, UserCheck } from 'lucide-react'
+import { Button, Card, CardHead, Cite, Empty, Linked, Reading, Status, Tag } from '../components/ui'
+import { Recommendation } from './Evidence'
+import { ReviewPanel } from './LiveRun'
 import { fmtInt, fmtMs, fmtPct, fmtTime, go, useData } from '../lib/hooks'
 import { runDataset } from '../lib/api'
 import { useStore } from '../store/useStore'
@@ -13,7 +15,7 @@ function Statement({ item, ds, tone }) {
     <li className="flex gap-3 py-3 border-b border-rule last:border-0">
       <span className={clsx('mt-[7px] w-1.5 h-1.5 rounded-full flex-none', tone === 'amber' ? 'bg-amber' : 'bg-ink')} />
       <div className="min-w-0">
-        <p className="text-[13.5px] leading-relaxed text-ink">{item.text}</p>
+        <p className="text-[13.5px] leading-relaxed text-ink"><Linked text={item.text} ds={ds} /></p>
         <div className="mt-1.5 flex flex-wrap gap-1">
           {item.cites.map((c) => <Cite key={c} id={c} ds={ds} />)}
         </div>
@@ -71,6 +73,61 @@ function Briefing({ ds }) {
   )
 }
 
+// ---------------------------------------------------------------- recommendations + forecast
+
+function Recommendations({ ds }) {
+  const { data: a } = useData(`/datasets/${ds}/advice`)
+  const waiting = useStore((s) => !!s.review[ds])
+  const r = a?.review && a.review.status === 'pending' && !waiting ? { ...a.review, status: 'not reviewed' } : a?.review
+  const tone = r?.status === 'approved' ? 'signal' : r?.status === 'pending' ? 'amber' : r?.status === 'not reviewed' ? 'ink' : r ? 'fault' : 'ink'
+  return (
+    <Card>
+      <CardHead fig="VII" title="Recommended actions"
+        note="Written by the Advisor for the top incidents, checked against the evidence, then approved or rejected by a person."
+        right={r && <Tag tone={tone}><UserCheck size={12} /> {r.status === 'pending' ? 'awaiting review' : r.status}</Tag>} />
+      {!a?.recommendations ? <Empty title="No recommendations yet">Run the agents: the Advisor writes them after the briefing is verified.</Empty> : (
+        <div className="px-5 py-4">
+          {a.summary && <p className="font-display text-[1.15rem] leading-snug font-medium mb-3"><Linked text={a.summary} ds={ds} /></p>}
+          <ol className="flex flex-col gap-3.5">{a.recommendations.map((x, i) => <li key={i}><Recommendation r={x} ds={ds} /></li>)}</ol>
+          <p className="mt-4 pt-3 border-t border-rule text-[11.5px] text-ink-3">
+            {a.from_model} from the model · {a.from_playbook} from the playbook{a.dropped?.length ? ` · ${a.dropped.length} failed the evidence check` : ''}
+            {r?.note && <> · reviewer note: “{r.note}”</>}
+          </p>
+        </div>
+      )}
+    </Card>
+  )
+}
+
+function Forecast({ ds }) {
+  const { data: f } = useData(`/datasets/${ds}/forecast`)
+  const t = f?.test
+  return (
+    <Card>
+      <CardHead fig={<Gauge size={12} />} title="Oracle forecast" note={f?.question} />
+      {!f?.question ? <Empty title="No forecast yet" /> : !f.trained ? <p className="px-5 py-4 text-[12.5px] text-ink-3">{f.reason}</p> : (
+        <div className="px-5 py-4">
+          <p className="text-[12px] text-ink-3">Risk at the end of the log</p>
+          <p className="mt-0.5 flex items-baseline gap-2">
+            <span className="num text-[34px] font-semibold leading-none">{f.now.risk.toFixed(2)}</span>
+            <Tag tone={f.now.level === 'high' ? 'fault' : f.now.level === 'medium' ? 'amber' : 'ink'}>{f.now.level}</Tag>
+          </p>
+          <div className="mt-3 flex flex-col gap-1.5">
+            <Reading label="Test AUC (unseen last 30%)" value={t.auc ?? '—'} />
+            <Reading label="Onsets warned" value={`${t.warned} / ${t.onsets}`} />
+            <Reading label="Median warning time" value={t.median_lead ?? '—'} />
+            <Reading label="Alarm precision" value={t.precision == null ? '—' : fmtPct(t.precision)} />
+            <Reading label="Always-yes precision" value={fmtPct(f.naive_precision)} />
+          </div>
+          <p className="mt-3 text-[11.5px] text-ink-3 leading-snug">Strongest signals: {f.drivers.slice(0, 3).map((d) => `${d.label} (${d.direction})`).join('; ')}.</p>
+          {f.test_note && <p className="mt-2 text-[11.5px] text-amber-ink leading-snug">{f.test_note}</p>}
+          <p className="mt-2 text-[11.5px] text-truth leading-snug">{f.note}</p>
+        </div>
+      )}
+    </Card>
+  )
+}
+
 // ---------------------------------------------------------------- scoreboard
 
 function Scoreboard({ ds }) {
@@ -115,8 +172,11 @@ const STAGES = [
   ['II', 'Cartographer', 'annotate', 'Explain templates with the model'],
   ['IV', 'Skeptic', 'skeptic', 'Argue each anomaly is benign; demote the weak ones'],
   ['V', 'Correlator', 'correlate', 'Group anomalies into incidents, find the root cause'],
+  ['VI', 'Oracle', 'oracle', 'Forecast failure risk (trained on early time, tested on later)'],
   ['III', 'Sentinel', 'brief', 'Write the briefing with citations'],
   ['—', 'Verifier', 'verify', 'Check every citation and number'],
+  ['VII', 'Advisor', 'advise', 'Recommend an action per top incident'],
+  ['H', 'Human reviewer', 'review', 'Approve, or reject with a note'],
 ]
 
 function Agents({ ds }) {
@@ -197,10 +257,16 @@ export default function Overview({ ds }) {
         <Card className="px-5 py-3 border-fault/40 bg-fault-wash text-[13px] text-fault">Run failed: {run.error}</Card>
       )}
 
+      <ReviewPanel ds={ds} />
+
       <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_340px]">
-        <Briefing ds={ds} />
+        <div className="flex flex-col gap-6 min-w-0">
+          <Briefing ds={ds} />
+          <Recommendations ds={ds} />
+        </div>
         <div className="flex flex-col gap-6">
           <Scoreboard ds={ds} />
+          <Forecast ds={ds} />
         </div>
       </div>
       <Agents ds={ds} />

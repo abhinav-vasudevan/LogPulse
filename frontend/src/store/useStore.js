@@ -16,6 +16,9 @@ function reduce(s, ev) {
   // the model writing, token by token: shown live, never kept in the feed.
   // A finished call stays on screen (done) so it can still be read; the next
   // call replaces it and gets a new seq.
+  // live detection replay: its own slice, never in the ledger feed
+  if (ev.type.startsWith('live_')) return reduceLive(s, ev)
+
   if (ev.type === 'llm_stream') {
     const prev = s.stream[ds]
     const seq = !prev ? 1 : prev.done ? prev.seq + 1 : prev.seq
@@ -30,6 +33,7 @@ function reduce(s, ev) {
     next.agents = { ...s.agents, [ds]: {} }
     next.usage = { ...s.usage, [ds]: ZERO }
     next.stream = { ...s.stream, [ds]: null }
+    next.review = { ...s.review, [ds]: null }
   } else if (END_STATUS[ev.type]) {
     const status = END_STATUS[ev.type]
     next.runs = {
@@ -45,6 +49,17 @@ function reduce(s, ev) {
     }
     if (s.stream[ds]) next.stream = { ...s.stream, [ds]: { ...s.stream[ds], done: true } }
     next.dataVersion = s.dataVersion + 1
+    next.review = { ...s.review, [ds]: null }
+  }
+
+  if (ev.type === 'review_request') {
+    next.review = { ...s.review, [ds]: { run_id: ev.run_id, round: ev.round, actions: ev.actions, since: ev.ts } }
+    next.dataVersion = s.dataVersion + 1   // advice.json was just written: refetch it
+    const cur = (next.agents || s.agents)[ds] || {}
+    next.agents = { ...s.agents, ...(next.agents || {}), [ds]: { ...cur, review: { ...(cur.review || {}), status: 'waiting', summary: ev.summary, ts: ev.ts } } }
+  }
+  if (ev.node === 'review' && ev.type === 'agent_end') {
+    next.review = { ...s.review, [ds]: null }
   }
 
   if (ev.node && ds && ['agent_start', 'agent_end', 'agent_fail', 'llm_call', 'progress'].includes(ev.type)) {
@@ -88,6 +103,30 @@ function reduce(s, ev) {
   return next
 }
 
+const LIVE_WINDOWS = 160
+const LIVE_ALERTS = 300
+
+function reduceLive(s, ev) {
+  const ds = ev.dataset
+  const cur = s.live[ds]
+  if (ev.type === 'live_start') {
+    return { live: { ...s.live, [ds]: { ...ev, running: true, windows: [], alerts: [], lines: [], counts: {}, last: null } } }
+  }
+  if (!cur || (ev.session && cur.session && ev.session !== cur.session)) return {}
+  if (ev.type === 'live_window') {
+    const lines = [...(ev.lines || []).map((l) => ({ ...l, w: ev.i })), ...cur.lines].slice(0, 60)
+    const { lines: _drop, ...w } = ev
+    return { live: { ...s.live, [ds]: { ...cur, windows: [...cur.windows, w].slice(-LIVE_WINDOWS), lines, counts: ev.counts, last: w } } }
+  }
+  if (ev.type === 'live_alert') {
+    const a = ev.alert
+    const alerts = ev.new ? [a, ...cur.alerts].slice(0, LIVE_ALERTS) : cur.alerts.map((x) => (x.id === a.id ? a : x))
+    return { live: { ...s.live, [ds]: { ...cur, alerts } } }
+  }
+  if (ev.type === 'live_end') return { live: { ...s.live, [ds]: { ...cur, running: false, reason: ev.reason } } }
+  return {}
+}
+
 export const useStore = create((set, get) => ({
   connected: false,
   events: [],
@@ -97,6 +136,8 @@ export const useStore = create((set, get) => ({
   llm: ZERO,
   usage: {}, // per dataset, current run only
   stream: {}, // per dataset, the model's live output
+  review: {}, // per dataset, a pending human review
+  live: {}, // per dataset, the live detection replay
   dataVersion: 0,
   datasets: [],
   health: null,
@@ -123,7 +164,7 @@ export const useStore = create((set, get) => ({
       if (ev.type === '__replay__') {
         let s = { ...get(), events: [] }
         for (const e of ev.events) s = { ...s, ...reduce(s, e) }
-        set({ events: s.events, agents: s.agents, runs: s.runs, llm: s.llm, usage: s.usage, heartbeat: s.heartbeat })
+        set({ events: s.events, agents: s.agents, runs: s.runs, llm: s.llm, usage: s.usage, heartbeat: s.heartbeat, review: s.review })
         return
       }
       set((s) => reduce(s, ev))
