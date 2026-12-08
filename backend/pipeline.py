@@ -461,7 +461,12 @@ async def run(dataset: str, force_ingest: bool = False) -> dict:
         raise ValueError(f"Unknown dataset {dataset!r}")
     run_id = f"RUN-{uuid.uuid4().hex[:8]}"
     await events.publish({"type": "run_start", "dataset": dataset, "run_id": run_id})
+    usage.set_context(ds=dataset, run_id=run_id)
     t0 = time.monotonic()
+    waited = 0.0   # time parked at the human gate: the machine is idle then
+
+    def work_ms() -> int:
+        return round((time.monotonic() - t0 - waited) * 1000)
     config = {"configurable": {"thread_id": run_id}}
     try:
         final = await GRAPH.ainvoke(
@@ -476,22 +481,27 @@ async def run(dataset: str, force_ingest: bool = False) -> dict:
                                   "round": final.get("review_round", 1),
                                   "actions": len((final.get("advice") or {}).get("recommendations", [])),
                                   "summary": "Waiting for a person to approve or reject the recommended actions"})
+            w0 = time.monotonic()
             try:
                 decision = await fut
             finally:
+                waited += time.monotonic() - w0
                 REVIEWS.pop(run_id, None)
                 PENDING.pop(dataset, None)
             final = await GRAPH.ainvoke(Command(resume=decision), config=config)
     except asyncio.CancelledError:
+        usage.record_run(dataset, run_id, work_ms(), "cancelled")
         await events.publish({"type": "run_cancelled", "dataset": dataset, "run_id": run_id,
                               "ms": round((time.monotonic() - t0) * 1000),
                               "summary": "Stopped by a human operator"})
         raise
     except Exception as e:
+        usage.record_run(dataset, run_id, work_ms(), "failed")
         await events.publish({"type": "run_fail", "dataset": dataset, "run_id": run_id,
                               "error": f"{type(e).__name__}: {e}"[:400]})
         raise
-    await events.publish({"type": "run_end", "dataset": dataset, "run_id": run_id,
+    usage.record_run(dataset, run_id, work_ms(), "done")
+    await events.publish({"type": "run_end", "dataset": dataset, "run_id": run_id, "work_ms": work_ms(),
                           "ms": round((time.monotonic() - t0) * 1000),
                           "anomalies": final["triage"]["anomalies"]})
     return {"run_id": run_id, "triage": final["triage"], "profile": final["profile"]}

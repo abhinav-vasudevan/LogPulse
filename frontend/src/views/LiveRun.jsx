@@ -4,6 +4,7 @@ import { AnimatePresence, motion } from 'framer-motion'
 import { ArrowDown, ArrowRight, Check, CircleStop, Cpu, Gavel, Play, Radio, UserCheck, X as XIcon } from 'lucide-react'
 import { Button, Card, CardHead, Empty, Linked, Reading, Status, STATUS_COLOR, Tag } from '../components/ui'
 import { fmtInt, fmtMs, useData } from '../lib/hooks'
+import { money, useLiveCost } from '../lib/cost'
 import { runDataset, stopDataset, submitReview } from '../lib/api'
 import { useStore } from '../store/useStore'
 import { Recommendation } from './Evidence'
@@ -323,38 +324,16 @@ export function ReviewPanel({ ds }) {
 
 // ---------------------------------------------------------------- tokens and cost
 
-const RATES_KEY = 'logpulse.rates'
-const DEFAULT_RATES = { in: 0.15, out: 0.6 } // USD per million tokens, a small hosted model
-
-function useRates() {
-  const [rates, setRates] = useState(() => {
-    try { return { ...DEFAULT_RATES, ...JSON.parse(localStorage.getItem(RATES_KEY) || '{}') } } catch { return DEFAULT_RATES }
-  })
-  const update = (k, v) => {
-    const next = { ...rates, [k]: Math.max(0, Number(v) || 0) }
-    setRates(next)
-    localStorage.setItem(RATES_KEY, JSON.stringify(next))
-  }
-  return [rates, update]
-}
-
-export const usd = (x) => (x < 0.01 && x > 0 ? `$${x.toFixed(4)}` : `$${(x || 0).toFixed(2)}`)
+export const usd = money
 
 function Usage({ ds }) {
   const usage = useStore((s) => s.usage[ds])
-  const session = useStore((s) => s.llm)
   const stream = useStore((s) => s.stream[ds])
-  const [rates, setRate] = useRates()
-  const { data: all } = useData('/usage')
-  const hw = all?.rates
+  const cost = useLiveCost(ds)
+  const hw = cost.rates
   const live = stream && !stream.done ? stream.tokens_out || 0 : 0
   const tin = usage?.tokensIn || 0
   const tout = (usage?.tokensOut || 0) + live
-  const cloud = (tin * rates.in + tout * rates.out) / 1e6
-  const sessionCloud = (session.tokensIn * rates.in + (session.tokensOut + live) * rates.out) / 1e6
-  // energy: model time x machine power x electricity price (rates from the API settings)
-  const energy = hw ? ((usage?.ms || 0) / 3.6e6) * (hw.watts / 1000) * hw.kwh_price : 0
-  const allCloud = all ? (all.total.tokens_in * rates.in + all.total.tokens_out * rates.out) / 1e6 : 0
   return (
     <Card>
       <CardHead fig={<Cpu size={12} />} title="Tokens and cost" note="This run, counted live as the model writes." />
@@ -362,8 +341,10 @@ function Usage({ ds }) {
         <div className="grid grid-cols-2 gap-3">
           <div>
             <p className="text-[11.5px] text-ink-3">Tokens in</p>
-            <p className="num text-[24px] font-semibold leading-tight">{fmtInt(tin)}</p>
-            {live > 0 && <p className="text-[10.5px] text-ink-3 leading-tight">prompt counted when the call returns</p>}
+            <p className="num text-[24px] font-semibold leading-tight">
+              {fmtInt(tin)}{live > 0 && stream.prompt_est > 0 && <span className="ml-1 text-[11px] text-signal align-middle">+~{fmtInt(stream.prompt_est)} est.</span>}
+            </p>
+            {live > 0 && <p className="text-[10.5px] text-ink-3 leading-tight">prompt estimated now, exact when the call returns</p>}
           </div>
           <div>
             <p className="text-[11.5px] text-ink-3">Tokens out</p>
@@ -378,31 +359,25 @@ function Usage({ ds }) {
           <Reading label="Model time" value={usage?.ms ? fmtMs(usage.ms) : '—'} />
         </div>
         <div className="mt-4 pt-3 border-t border-rule flex flex-col gap-1.5">
-          <Reading label="Cloud bill (model runs locally)" value="$0.00" tone="var(--color-signal)" />
-          <Reading label="Energy, this run" value={hw ? usd(energy) : '—'} />
-          <Reading label="Cloud-equivalent, this run" value={usd(cloud)} />
-          <Reading label="Cloud-equivalent, since API start" value={usd(sessionCloud)} />
+          <div className="flex items-baseline justify-between">
+            <span className="text-[11.5px] text-ink-3 inline-flex items-center gap-1.5">This run{cost.ticking && <span className="w-1.5 h-1.5 rounded-full bg-signal pulse-dot" />}</span>
+            <span className="num text-[11px] text-ink-3">{fmtMs(cost.run.work_ms)} of machine work</span>
+          </div>
+          <Reading label="Energy" value={`${money(cost.run.energy)} · ${(cost.run.kwh * 1000).toFixed(2)} Wh`} tone={cost.ticking ? 'var(--color-signal)' : undefined} />
+          <Reading label="Cloud-equivalent" value={money(cost.run.cloud)} tone={cost.live ? 'var(--color-signal)' : undefined} />
+          <Reading label="Cloud bill (model runs locally)" value="$0.00" />
         </div>
         <div className="mt-3 pt-3 border-t border-rule flex flex-col gap-1.5">
-          <p className="text-[11.5px] text-ink-3">All runs to date{all?.since ? ` (since ${new Date(all.since * 1000).toLocaleDateString('en-GB')})` : ''}, kept across restarts</p>
-          <Reading label="Model calls · tokens" value={all ? `${fmtInt(all.total.calls)} · ${fmtInt(all.total.tokens_in + all.total.tokens_out)}` : '—'} />
-          <Reading label="Model time" value={all ? fmtMs(all.total.ms) : '—'} />
-          <Reading label="Energy" value={all ? `${usd(all.total.energy_usd)} (${all.total.energy_kwh.toFixed(3)} kWh)` : '—'} />
-          <Reading label="Cloud-equivalent" value={all ? usd(allCloud) : '—'} />
+          <p className="text-[11.5px] text-ink-3">All runs to date{cost.all?.since ? ` (since ${new Date(cost.all.since * 1000).toLocaleDateString('en-GB')})` : ''}, kept across restarts</p>
+          <Reading label="Runs · model calls · tokens" value={cost.all ? `${fmtInt(cost.all.runs)} · ${fmtInt(cost.all.calls)} · ${fmtInt(cost.all.tokens)}` : '—'} />
+          <Reading label="Energy" value={cost.all ? `${money(cost.all.energy)} · ${cost.all.kwh.toFixed(3)} kWh` : '—'} />
+          <Reading label="Cloud-equivalent" value={cost.all ? money(cost.all.cloud) : '—'} />
         </div>
-        <details className="mt-3 text-[11.5px] text-ink-3">
-          <summary className="cursor-pointer select-none">Estimate rates (USD per million tokens)</summary>
-          <div className="mt-2 grid grid-cols-2 gap-2">
-            {[['in', 'Input'], ['out', 'Output']].map(([k, l]) => (
-              <label key={k} className="flex flex-col gap-1">
-                <span>{l}</span>
-                <input type="number" min="0" step="0.05" value={rates[k]} onChange={(e) => setRate(k, e.target.value)}
-                  className="num h-8 px-2 rounded-[5px] border border-rule-2 bg-paper text-ink text-[12px]" />
-              </label>
-            ))}
-          </div>
-          <p className="mt-2 leading-snug">Cloud-equivalent: what the same tokens would cost on a hosted model at these rates. Energy uses {hw ? `${hw.watts} W at $${hw.kwh_price}/kWh` : 'the API settings'} (LOGPULSE_WATTS, LOGPULSE_KWH_PRICE).</p>
-        </details>
+        <p className="mt-3 text-[11px] text-ink-3 leading-snug">
+          Energy: machine working time × {hw.watts} W × ${hw.kwh_price}/kWh, ticking every second a run works (waits for a human are not counted).
+          Cloud-equivalent: the same tokens on a hosted model at ${hw.rate_in} in / ${hw.rate_out} out per million, growing as the model writes.
+          Set with LOGPULSE_WATTS, LOGPULSE_KWH_PRICE, LOGPULSE_RATE_IN, LOGPULSE_RATE_OUT.
+        </p>
       </div>
     </Card>
   )

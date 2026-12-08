@@ -3,6 +3,7 @@ import { ChartColumn, FileSearch, LayoutDashboard, ListTree, Radar, Radio, Scrol
 import { Wordmark } from './ui'
 import { useStore } from '../store/useStore'
 import { fmtInt } from '../lib/hooks'
+import { money, useLiveCost } from '../lib/cost'
 
 export const NAV = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
@@ -47,6 +48,7 @@ function InstrumentBar({ ds }) {
   const health = useStore((s) => s.health)
   const d = useStore((s) => s.datasets.find((x) => x.id === ds))
   const p = d?.profile
+  const cost = useLiveCost(ds)
   const items = [
     ['Lines', p ? fmtInt(p.lines) : '—'],
     ['Templates', p ? fmtInt(p.templates) : '—'],
@@ -54,6 +56,8 @@ function InstrumentBar({ ds }) {
     ['Model', health?.ollama?.reachable ? health.ollama.model : 'offline'],
     ['Model calls', fmtInt(llm.calls)],
     ['Tokens', fmtInt(llm.tokensIn + llm.tokensOut)],
+    ['Energy cost', cost.all ? money(cost.all.energy) : '—', cost.ticking],
+    ['Cloud-equivalent', cost.all ? money(cost.all.cloud) : '—', cost.live],
     ['CPU', hb ? `${Math.round(hb.cpu_pct)}%` : '—'],
     ['RAM', hb ? `${Math.round(hb.mem_pct)}%` : '—'],
   ]
@@ -65,10 +69,10 @@ function InstrumentBar({ ds }) {
           <span className={clsx('w-1.5 h-1.5 rounded-full', connected ? 'bg-[#3fd0bf] pulse-dot' : 'bg-[#ff7a9c]')} />
           {connected ? 'Live' : 'Reconnecting'}
         </span>
-        {items.map(([k, v]) => (
+        {items.map(([k, v, on]) => (
           <span key={k} className="inline-flex items-baseline gap-2 text-[12px] whitespace-nowrap">
             <span className="text-paper/55">{k}</span>
-            <span className="num font-medium">{v}</span>
+            <span className={clsx('num font-medium', on && 'text-[#3fd0bf]')}>{v}</span>
           </span>
         ))}
       </div>

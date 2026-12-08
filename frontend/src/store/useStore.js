@@ -32,6 +32,7 @@ function reduce(s, ev) {
     next.runs = { ...s.runs, [ds]: { status: 'running', run_id: ev.run_id, started: ev.ts } }
     next.agents = { ...s.agents, [ds]: {} }
     next.usage = { ...s.usage, [ds]: ZERO }
+    next.work = { ...s.work, [ds]: 0 }
     next.stream = { ...s.stream, [ds]: null }
     next.review = { ...s.review, [ds]: null }
   } else if (END_STATUS[ev.type]) {
@@ -86,6 +87,7 @@ function reduce(s, ev) {
     }
   }
 
+  if ((ev.type === 'llm_call' && ev.ok) || END_STATUS[ev.type]) next.usageVersion = s.usageVersion + 1 // refetch saved totals
   if (ev.type === 'llm_call' && ev.ok) {
     const u = s.usage[ds] || ZERO
     next.usage = {
@@ -138,6 +140,8 @@ export const useStore = create((set, get) => ({
   usage: {}, // per dataset, current run only
   stream: {}, // per dataset, the model's live output
   review: {}, // per dataset, a pending human review
+  work: {}, // per dataset, ms the machine has worked on the current run (for the live energy cost)
+  usageVersion: 0,
   live: {}, // per dataset, the live detection replay
   dataVersion: 0,
   datasets: [],
@@ -156,6 +160,17 @@ export const useStore = create((set, get) => ({
 
   connect() {
     if (get()._ws) return
+    // the machine's working clock: one tick a second for every run that is working (not waiting on a human)
+    if (!get()._ticker) {
+      set({ _ticker: setInterval(() => {
+        const s = get()
+        const busy = Object.entries(s.runs).filter(([ds, r]) => r.status === 'running' && !s.review[ds]).map(([ds]) => ds)
+        if (!busy.length) return
+        const work = { ...s.work }
+        for (const ds of busy) work[ds] = (work[ds] || 0) + 1000
+        set({ work })
+      }, 1000) })
+    }
     const proto = window.location.protocol === 'https:' ? 'wss' : 'ws'
     const ws = new WebSocket(`${proto}://${window.location.host}/ws`)
     set({ _ws: ws })
