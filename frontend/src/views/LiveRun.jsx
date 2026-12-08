@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
 import { AnimatePresence, motion } from 'framer-motion'
-import { ArrowRight, CircleStop, Cpu, Gavel, Play, Radio } from 'lucide-react'
+import { ArrowDown, ArrowRight, CircleStop, Cpu, Gavel, Play, Radio } from 'lucide-react'
 import { Button, Card, CardHead, Empty, Reading, Status, STATUS_COLOR, Tag } from '../components/ui'
 import { fmtInt, fmtMs, useData } from '../lib/hooks'
 import { runDataset, stopDataset } from '../lib/api'
@@ -16,6 +16,7 @@ function useClock(running) {
   const [now, setNow] = useState(() => Date.now() / 1000)
   useEffect(() => {
     if (!running) return undefined
+    setNow(Date.now() / 1000)
     const t = setInterval(() => setNow(Date.now() / 1000), 1000)
     return () => clearInterval(t)
   }, [running])
@@ -170,6 +171,44 @@ export function AgentGraph({ ds, detectors, runEvents, runStatus }) {
 
 // ---------------------------------------------------------------- now working
 
+// The model's output so far. Follows new text while you are at the bottom;
+// scroll up to read and it stays put until you jump back to the latest.
+function StreamBox({ text, done }) {
+  const ref = useRef(null)
+  const stick = useRef(true)   // follow new text; only a scroll by the reader turns it off
+  const ours = useRef(-1)      // scrollTop we set ourselves, so our own scroll events are ignored
+  const [away, setAway] = useState(false)
+  const toBottom = () => {
+    const el = ref.current
+    if (!el) return
+    el.scrollTop = el.scrollHeight
+    ours.current = el.scrollTop
+  }
+  useLayoutEffect(() => { if (stick.current) toBottom() }, [text])
+  const onScroll = () => {
+    const el = ref.current
+    if (Math.abs(el.scrollTop - ours.current) < 2) return
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 24
+    stick.current = atBottom
+    setAway(!atBottom)
+  }
+  const jump = () => { stick.current = true; setAway(false); toBottom() }
+  return (
+    <div className="relative mt-2">
+      <pre ref={ref} onScroll={onScroll} tabIndex={0} aria-label="Model output"
+        className="h-[220px] resize-y min-h-[120px] overflow-y-auto overscroll-contain rounded-[6px] bg-ink text-[#d9f2ee] px-3 py-2.5 text-[11.5px] leading-[1.55] whitespace-pre-wrap break-words font-mono focus:outline-none focus-visible:ring-2 focus-visible:ring-signal">
+        {text || ' '}{!done && <span className="caret">▍</span>}
+      </pre>
+      {away && (
+        <button type="button" onClick={jump}
+          className="absolute bottom-2.5 right-4 h-7 px-2.5 rounded-full bg-paper/95 text-ink text-[11.5px] font-medium flex items-center gap-1 shadow">
+          <ArrowDown size={12} /> {done ? 'Jump to end' : 'Jump to latest'}
+        </button>
+      )}
+    </div>
+  )
+}
+
 function NowWorking({ ds, running }) {
   const agents = useStore((s) => s.agents[ds] ?? NONE)
   const stream = useStore((s) => s.stream[ds])
@@ -199,18 +238,21 @@ function NowWorking({ ds, running }) {
           <div>
             <div className="flex items-baseline justify-between gap-3 text-[12px]">
               <span className="font-medium text-ink">
-                {stream.agent} is {stream.node === 'brief' ? `writing the briefing${stream.round > 1 ? ` (draft ${stream.round})` : ''}` : 'explaining templates'}
+                {stream.done ? `Last output: ${stream.agent}, ` : `${stream.agent} is `}
+                {stream.node === 'brief'
+                  ? `${stream.done ? 'briefing' : 'writing the briefing'}${stream.round > 1 ? ` (draft ${stream.round})` : ''}`
+                  : stream.done ? 'template meanings' : 'explaining templates'}
               </span>
               <span className="num text-ink-3">
-                {stream.waiting_s != null
+                {!stream.done && stream.waiting_s != null
                   ? `reading the prompt · ${stream.waiting_s.toFixed(0)} s`
-                  : `${fmtInt(stream.tokens_out)} tokens${stream.tps ? ` · ${stream.tps} tok/s` : ''}`}
+                  : `${fmtInt(stream.tokens_out)} tokens${!stream.done && stream.tps ? ` · ${stream.tps} tok/s` : ''}`}
               </span>
             </div>
-            <pre className="mt-2 h-[132px] overflow-hidden rounded-[6px] bg-ink text-[#d9f2ee] px-3 py-2.5 text-[11.5px] leading-[1.55] whitespace-pre-wrap break-words font-mono flex flex-col justify-end">
-              <span>{stream.tail || ' '}<span className="caret">▍</span></span>
-            </pre>
-            <p className="mt-1.5 text-[11px] text-ink-3">{stream.model} on this machine, streamed token by token. Not stored in the ledger.</p>
+            <StreamBox key={`${stream.run_id}-${stream.seq}`} text={stream.text} done={stream.done} />
+            <p className="mt-1.5 text-[11px] text-ink-3">
+              {stream.trimmed && 'Earlier output trimmed. '}{stream.model} on this machine, streamed token by token. Not stored in the ledger.
+            </p>
           </div>
         )}
       </div>
@@ -242,7 +284,7 @@ function Usage({ ds }) {
   const session = useStore((s) => s.llm)
   const stream = useStore((s) => s.stream[ds])
   const [rates, setRate] = useRates()
-  const live = stream?.tokens_out || 0
+  const live = stream && !stream.done ? stream.tokens_out || 0 : 0
   const tin = usage?.tokensIn || 0
   const tout = (usage?.tokensOut || 0) + live
   const cloud = (tin * rates.in + tout * rates.out) / 1e6
@@ -266,7 +308,7 @@ function Usage({ ds }) {
         </div>
         <div className="mt-3 flex flex-col gap-1.5">
           <Reading label="Model calls" value={fmtInt(usage?.calls || 0)} />
-          <Reading label="Speed" value={stream?.tps ? `${stream.tps} tok/s` : '—'} />
+          <Reading label="Speed" value={live && stream.tps ? `${stream.tps} tok/s` : '—'} />
           <Reading label="Model time" value={usage?.ms ? fmtMs(usage.ms) : '—'} />
         </div>
         <div className="mt-4 pt-3 border-t border-rule flex flex-col gap-1.5">
@@ -434,8 +476,7 @@ export default function LiveRun({ ds }) {
         </div>
         <div className="flex items-center gap-2">
           {running ? (
-            <Button onClick={stop} disabled={stopping}
-              className="bg-fault text-white hover:bg-[#931a41] shadow-[0_8px_16px_-10px_rgb(176_32_78/0.8)] h-11 px-5 text-[14px]">
+            <Button variant="danger" onClick={stop} disabled={stopping} className="h-11 px-5 text-[14px]">
               <CircleStop size={17} /> {stopping ? 'Stopping…' : 'Stop the agents'}
             </Button>
           ) : (

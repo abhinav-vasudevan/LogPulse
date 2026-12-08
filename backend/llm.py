@@ -60,6 +60,21 @@ class LLMResult:
 ProgressFn = Callable[[dict], Awaitable[None]]
 
 
+STREAM_CHARS = 16_000  # how much of the live output the dashboard can scroll back through
+
+
+def _progress(parts: list[str], chunks: int, started: float, first_token_at: float | None, now: float) -> dict:
+    text = "".join(parts)
+    gen_s = now - first_token_at if first_token_at else 0
+    return {
+        "tokens_out": chunks,
+        "tps": round(chunks / gen_s, 1) if gen_s > 0.5 else None,
+        "waiting_s": round(now - started, 1) if first_token_at is None else None,
+        "text": text[-STREAM_CHARS:],
+        "trimmed": len(text) > STREAM_CHARS,
+    }
+
+
 async def chat_json(
     system: str,
     user: str,
@@ -113,13 +128,9 @@ async def chat_json(
                     now = time.monotonic()
                     if on_progress and now - last_report >= 0.6:
                         last_report = now
-                        gen_s = now - first_token_at if first_token_at else 0
-                        await on_progress({
-                            "tokens_out": chunks,
-                            "tps": round(chunks / gen_s, 1) if gen_s > 0.5 else None,
-                            "waiting_s": round(now - started, 1) if first_token_at is None else None,
-                            "tail": "".join(parts)[-280:],
-                        })
+                        await on_progress(_progress(parts, chunks, started, first_token_at, now))
+                if on_progress:  # the throttle skips the last stretch; send the finished text
+                    await on_progress(_progress(parts, chunks, started, first_token_at, time.monotonic()))
     except httpx.ConnectError as e:
         raise LLMConnectionError(f"Ollama not reachable at {BASE}") from e
     except httpx.TimeoutException as e:

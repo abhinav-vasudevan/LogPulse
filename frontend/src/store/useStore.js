@@ -13,8 +13,14 @@ function reduce(s, ev) {
   if (ev.type === 'heartbeat') return { heartbeat: ev }
   const ds = ev.dataset
 
-  // the model writing, token by token: shown live, never kept in the feed
-  if (ev.type === 'llm_stream') return { stream: { ...s.stream, [ds]: ev } }
+  // the model writing, token by token: shown live, never kept in the feed.
+  // A finished call stays on screen (done) so it can still be read; the next
+  // call replaces it and gets a new seq.
+  if (ev.type === 'llm_stream') {
+    const prev = s.stream[ds]
+    const seq = !prev ? 1 : prev.done ? prev.seq + 1 : prev.seq
+    return { stream: { ...s.stream, [ds]: { ...ev, seq, done: false } } }
+  }
 
   const events = [ev, ...s.events].slice(0, KEEP)
   const next = { events }
@@ -37,7 +43,7 @@ function reduce(s, ev) {
       [ds]: Object.fromEntries(Object.entries(cur).map(([k, a]) =>
         [k, a.status === 'running' ? { ...a, status: status === 'done' ? 'done' : status } : a])),
     }
-    next.stream = { ...s.stream, [ds]: null }
+    if (s.stream[ds]) next.stream = { ...s.stream, [ds]: { ...s.stream[ds], done: true } }
     next.dataVersion = s.dataVersion + 1
   }
 
@@ -60,7 +66,9 @@ function reduce(s, ev) {
   }
 
   if (ev.node && ds && (ev.type === 'agent_end' || ev.type === 'agent_fail' || ev.type === 'llm_call')) {
-    if (s.stream[ds]?.node === ev.node) next.stream = { ...s.stream, [ds]: null }
+    if (s.stream[ds]?.node === ev.node && !s.stream[ds].done) {
+      next.stream = { ...s.stream, [ds]: { ...s.stream[ds], done: true } }
+    }
   }
 
   if (ev.type === 'llm_call' && ev.ok) {

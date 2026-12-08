@@ -46,6 +46,7 @@ export function CardHead({ fig, title, note, right, className }) {
 const BUTTON = {
   ink: 'bg-ink text-paper hover:bg-[#2c2f33] shadow-[0_8px_16px_-10px_rgb(26_28_30/0.7)]',
   signal: 'bg-signal text-white hover:bg-[#0b6158] shadow-[0_8px_16px_-10px_rgb(14_116_105/0.7)]',
+  danger: 'bg-fault text-white hover:bg-[#931a41] shadow-[0_8px_16px_-10px_rgb(176_32_78/0.8)]',
   line: 'bg-sheet text-ink border border-rule-2 hover:border-ink/45 hover:bg-white',
   quiet: 'text-ink-2 hover:text-ink hover:bg-ink/[0.05]',
   onInk: 'text-paper border border-paper/35 hover:bg-paper/10 hover:border-paper/60',
