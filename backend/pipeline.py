@@ -518,6 +518,42 @@ def submit_review(dataset: str, approve: bool, note: str | None) -> dict:
     return {"run_id": pend["run_id"], "approve": approve, "note": note}
 
 
+async def review_saved(dataset: str, approve: bool, note: str | None) -> dict:
+    """The human gate without a run: approve the saved recommendations, or reject them
+    with a note and the Advisor rethinks in the background (a new round to review)."""
+    a = advisor.load(dataset)
+    if not a or not a.get("recommendations"):
+        raise KeyError("No recommendations to review yet: run the agents first")
+    rnd = int((a.get("review") or {}).get("round") or 0) + 1
+    body = {k: v for k, v in a.items() if k != "review"}
+    base = {"type": "advice_reviewed", "dataset": dataset, "agent": "Human reviewer", "numeral": "H", "node": "review",
+            "approve": approve, "note": note, "round": rnd}
+    if approve:
+        advisor.save(dataset, body, {"status": "approved", "note": note, "round": rnd, "ts": time.time()})
+        await events.publish({**base, "summary": "Approved the recommended actions"})
+        return {"approve": True, "round": rnd}
+    advisor.save(dataset, body, {"status": "rethinking", "note": note, "round": rnd, "ts": time.time()})
+    await events.publish({**base, "summary": f"Rejected: {note}"})
+
+    async def rethink() -> None:
+        usage.set_context(ds=dataset, agent="advise")
+        try:
+            res = await advisor.advise(dataset, note, a["recommendations"])
+            advisor.save(dataset, res, {"status": "not reviewed", "round": rnd, "after_note": note})
+            await events.publish({"type": "advice_updated", "dataset": dataset, "agent": "Advisor", "numeral": "VII",
+                                  "node": "advise", "round": rnd, "summary": res.get("summary", "")})
+        except Exception as e:  # noqa: BLE001 - surface the failure, keep the old advice
+            advisor.save(dataset, body, {"status": "rejected", "note": note, "round": rnd, "ts": time.time()})
+            await events.publish({"type": "advice_updated", "dataset": dataset, "agent": "Advisor", "numeral": "VII",
+                                  "node": "advise", "round": rnd, "error": f"{type(e).__name__}: {e}"[:300]})
+
+    RETHINK[dataset] = asyncio.create_task(rethink())
+    return {"approve": False, "round": rnd, "rethinking": True}
+
+
+RETHINK: dict[str, asyncio.Task] = {}
+
+
 if __name__ == "__main__":
     import sys
 

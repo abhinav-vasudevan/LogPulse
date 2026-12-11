@@ -73,6 +73,9 @@ function TopNav({ ds }) {
             <span className={clsx('w-1.5 h-1.5 rounded-full', connected ? 'bg-signal pulse-dot' : 'bg-fault')} />
             {connected ? 'Agents online' : 'Backend offline'}
           </span>
+          <a href="#/new" className="hidden sm:inline-flex no-underline">
+            <Button variant="quiet" size="sm">Upload log</Button>
+          </a>
           <a href={consoleHref(ds, 'live')} className="hidden sm:inline-flex no-underline">
             <Button variant="quiet" size="sm">Live run</Button>
           </a>

@@ -1,21 +1,32 @@
 // Thin fetch wrapper: errors surface as real exceptions with the server's message.
-export async function api(path, opts = {}) {
-  const res = await fetch(`/api${path}`, {
-    headers: { 'Content-Type': 'application/json' },
-    ...opts,
-  })
-  if (!res.ok) {
-    let detail = res.statusText
-    try {
-      detail = (await res.json()).detail ?? detail
-    } catch {
-      /* body was not JSON */
-    }
-    throw new Error(`${res.status}: ${detail}`)
+// A structured error (e.g. a failed format check) keeps its details on err.detail.
+async function check(res) {
+  if (res.ok) return res.json()
+  let detail = res.statusText
+  try {
+    detail = (await res.json()).detail ?? detail
+  } catch {
+    /* body was not JSON */
   }
-  return res.json()
+  if (detail && typeof detail === 'object') {
+    const err = new Error(detail.message || JSON.stringify(detail))
+    err.detail = detail
+    throw err
+  }
+  throw new Error(`${res.status}: ${detail}`)
 }
 
+export async function api(path, opts = {}) {
+  return check(await fetch(`/api${path}`, { headers: { 'Content-Type': 'application/json' }, ...opts }))
+}
+
+// multipart: no JSON content type, the browser sets the form boundary
+export async function uploadLogs(formData) {
+  return check(await fetch('/api/datasets/upload', { method: 'POST', body: formData }))
+}
+
+export const deleteDataset = (ds, force = false) =>
+  api(`/datasets/${ds}?force=${force ? 'true' : 'false'}`, { method: 'DELETE' })
 export const runDataset = (ds) => api(`/datasets/${ds}/run`, { method: 'POST' })
 export const stopDataset = (ds) => api(`/datasets/${ds}/stop`, { method: 'POST' })
 export const submitReview = (ds, approve, note) =>

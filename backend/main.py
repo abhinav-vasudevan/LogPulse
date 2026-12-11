@@ -11,20 +11,29 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
+import re
+import shutil
 import time
+import uuid
 from pathlib import Path
 
 import psutil
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from pydantic import BaseModel
 
-from . import advisor, events, live, llm, pipeline, store
-from .config import DATASETS, ROOT
+from . import advisor, events, learn, live, llm, pipeline, store
+from .config import DATASETS, PROCESSED, ROOT, USER_RAW, register_dataset, unregister_dataset
 from .sentinel import DETECTOR_INFO
+
+ALLOWED_EXT = {".log", ".txt"}
+_SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
+MAX_FILE_BYTES = int(os.environ.get("LOGPULSE_MAX_FILE_BYTES", str(50 * 1024 * 1024)))
+MAX_TOTAL_BYTES = int(os.environ.get("LOGPULSE_MAX_TOTAL_BYTES", str(150 * 1024 * 1024)))
 
 RUNS: dict[str, dict] = {}
 TASKS: dict[str, asyncio.Task] = {}  # live run tasks, so a human can stop them
@@ -104,6 +113,124 @@ def datasets():
     return [{**store.status(ds), "run": RUNS.get(ds)} for ds in DATASETS]
 
 
+def _safe_filename(raw_name: str | None) -> tuple[str, str]:
+    if not raw_name:
+        raise HTTPException(400, "Uploaded file is missing a filename.")
+    norm = raw_name.replace("\\", "/")
+    if ".." in norm.split("/"):
+        raise HTTPException(400, f"Invalid filename '{raw_name}'.")
+    orig = Path(norm).name
+    if not orig or orig in (".", ".."):
+        raise HTTPException(400, f"Invalid filename '{raw_name}'.")
+    if Path(orig).suffix.lower() not in ALLOWED_EXT:
+        raise HTTPException(400, f"Unsupported file '{orig}'. Please upload .log or .txt files.")
+    safe = _SAFE_NAME.sub("_", orig).strip("._") or "upload.log"
+    return orig, safe
+
+
+def _unique_path(directory: Path, name: str) -> Path:
+    cand = directory / name
+    if not cand.exists():
+        return cand
+    p = Path(name)
+    i = 2
+    while (directory / f"{p.stem}_{i}{p.suffix}").exists():
+        i += 1
+    return directory / f"{p.stem}_{i}{p.suffix}"
+
+
+@app.post("/api/datasets/upload")
+async def upload_dataset(
+    files: list[UploadFile] = File(...),
+    title: str = Form(""),
+    description: str = Form(""),
+):
+    if not files:
+        raise HTTPException(400, "Select at least one .log or .txt file.")
+
+    clean_title = title.strip()
+    if not clean_title:
+        first = Path((files[0].filename or "uploaded_log").replace("\\", "/")).name
+        clean_title = Path(first).stem or "Uploaded log"
+    slug = re.sub(r"[^a-z0-9]+", "-", clean_title.lower()).strip("-")[:24] or "log"
+    ds_id = f"user-{slug}-{uuid.uuid4().hex[:6]}"
+    session_dir = (USER_RAW / ds_id).resolve()
+    session_dir.mkdir(parents=True, exist_ok=True)
+
+    saved: list[Path] = []
+    file_meta: list[dict] = []
+    total_bytes = 0
+    try:
+        for uf in files:
+            orig, safe = _safe_filename(uf.filename)
+            dest = _unique_path(session_dir, safe).resolve()
+            if not dest.is_relative_to(session_dir):
+                raise HTTPException(400, f"Invalid path for '{orig}'.")
+            size = 0
+            with open(dest, "wb") as out:
+                while chunk := await uf.read(1024 * 1024):
+                    size += len(chunk)
+                    total_bytes += len(chunk)
+                    if size > MAX_FILE_BYTES:
+                        raise HTTPException(413, f"'{orig}' exceeds {MAX_FILE_BYTES // (1024 * 1024)} MB limit.")
+                    if total_bytes > MAX_TOTAL_BYTES:
+                        raise HTTPException(413, f"Total upload exceeds {MAX_TOTAL_BYTES // (1024 * 1024)} MB limit.")
+                    out.write(chunk)
+            await uf.close()
+            if size == 0:
+                raise HTTPException(400, f"File '{orig}' is empty.")
+            with open(dest, "rb") as f:
+                head = f.read(8192)
+                if b"\x00" in head:
+                    raise HTTPException(400, f"File '{orig}' appears to be binary rather than text.")
+            if not any(ln.strip() for ln in dest.read_text(encoding="utf-8", errors="replace").splitlines()[:50]):
+                raise HTTPException(400, f"File '{orig}' contains no readable log lines.")
+            saved.append(dest)
+            file_meta.append({"original_name": orig, "stored_name": dest.name, "size_bytes": size})
+
+        spec = await learn.learn_multi(saved, use_model=True)
+        if not spec.get("accepted"):
+            chk = spec.get("check") or {}
+            raise HTTPException(422, {
+                "message": f"Could not parse log format reliably ({chk.get('rate', 0):.0%} parsed; need >= 95%).",
+                "rate": chk.get("rate", 0.0),
+                "method": spec.get("method"),
+                "error": chk.get("error") or chk.get("llm_error"),
+                "failures": chk.get("failures", [])[:5],
+            })
+
+        entry = learn.make_entry(clean_title, saved, spec, description=description.strip())
+        entry["files_meta"] = file_meta
+        register_dataset(ds_id, entry)
+        await events.publish({"type": "upload_complete", "dataset": ds_id, "title": clean_title, "files": len(saved)})
+        return {"dataset_id": ds_id, "dataset": store.status(ds_id), "files": file_meta,
+                "check": spec.get("check"), "preview": spec.get("preview", [])}
+    except Exception:
+        shutil.rmtree(session_dir, ignore_errors=True)
+        raise
+
+
+@app.delete("/api/datasets/{ds}")
+async def delete_dataset(ds: str, force: bool = False):
+    _ds(ds)
+    if not DATASETS[ds].get("user"):
+        raise HTTPException(400, f"Built-in dataset '{ds}' cannot be deleted.")
+    task = TASKS.get(ds)
+    if task and not task.done():
+        if not force:
+            raise HTTPException(409, f"A run on {ds} is in progress; stop it first or pass force=true.")
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await asyncio.wait_for(asyncio.shield(task), timeout=5)
+    TASKS.pop(ds, None)
+    RUNS.pop(ds, None)
+    shutil.rmtree(USER_RAW / ds, ignore_errors=True)
+    shutil.rmtree(PROCESSED / ds, ignore_errors=True)
+    unregister_dataset(ds)
+    await events.publish({"type": "dataset_deleted", "dataset": ds})
+    return {"deleted": ds}
+
+
 @app.post("/api/datasets/{ds}/run")
 async def run(ds: str, force_ingest: bool = False):
     _ds(ds)
@@ -153,13 +280,17 @@ def review_state(ds: str):
 
 
 @app.post("/api/datasets/{ds}/review")
-def review(ds: str, body: ReviewIn):
-    """The human gate: approve the recommended actions, or reject them with a note."""
+async def review(ds: str, body: ReviewIn):
+    """The human gate: approve the recommended actions, or reject them with a note.
+    With a run paused at the gate this resumes it; otherwise it reviews the saved advice."""
     _ds(ds)
-    if not body.approve and not (body.note or "").strip():
+    note = (body.note or "").strip()[:500] or None
+    if not body.approve and not note:
         raise HTTPException(422, "Say why you reject, so the Advisor can rethink")
     try:
-        return pipeline.submit_review(ds, body.approve, (body.note or "").strip()[:500] or None)
+        if pipeline.PENDING.get(ds):
+            return pipeline.submit_review(ds, body.approve, note)
+        return await pipeline.review_saved(ds, body.approve, note)
     except KeyError as e:
         raise HTTPException(409, str(e)) from e
 

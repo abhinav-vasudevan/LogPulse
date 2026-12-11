@@ -59,6 +59,8 @@ function reduce(s, ev) {
     const cur = (next.agents || s.agents)[ds] || {}
     next.agents = { ...s.agents, ...(next.agents || {}), [ds]: { ...cur, review: { ...(cur.review || {}), status: 'waiting', summary: ev.summary, ts: ev.ts } } }
   }
+  // a decision on the saved advice (no run needed), or the Advisor's rethought version
+  if (ev.type === 'advice_reviewed' || ev.type === 'advice_updated') next.dataVersion = s.dataVersion + 1
   if (ev.node === 'review' && ev.type === 'agent_end') {
     next.review = { ...s.review, [ds]: null }
   }
@@ -199,7 +201,7 @@ export const useStore = create((set, get) => ({
         return
       }
       set((s) => reduce(s, ev))
-      if (END_STATUS[ev.type]) get().loadDatasets()
+      if (END_STATUS[ev.type] || ev.type === 'upload_complete' || ev.type === 'dataset_deleted') get().loadDatasets()
     }
     ws.onclose = () => {
       set({ connected: false, _ws: null })

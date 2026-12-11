@@ -37,6 +37,8 @@ def status(ds: str) -> dict:
     return {
         "id": ds,
         **{k: DATASETS[ds][k] for k in ("title", "kind", "window", "label_kind")},
+        "user": bool(DATASETS[ds].get("user", False)),
+        "labelled": bool(DATASETS[ds].get("labelled", True)),
         "ingested": (out / "ingest.json").exists(),
         "analyzed": (out / "anomalies.json").exists(),
         "annotated": (out / "annotations.json").exists(),
