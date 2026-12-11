@@ -37,6 +37,8 @@ def status(ds: str) -> dict:
     return {
         "id": ds,
         **{k: DATASETS[ds][k] for k in ("title", "kind", "window", "label_kind")},
+        "user": bool(DATASETS[ds].get("user", False)),
+        "labelled": bool(DATASETS[ds].get("labelled", True)),
         "ingested": (out / "ingest.json").exists(),
         "analyzed": (out / "anomalies.json").exists(),
         "annotated": (out / "annotations.json").exists(),
@@ -114,6 +116,100 @@ def incidents(ds: str, limit: int = 200) -> dict:
     return {"total": len(inc), "items": inc[:limit]}
 
 
+def forecast(ds: str):
+    return _read(ds, "forecast.json")
+
+
+def anomaly_detail(ds: str, a: dict) -> dict:
+    """Everything needed to answer 'where and how was this detected?'."""
+    from .sentinel import DETECTOR_INFO, K
+    from .online import RULES
+    win = pd.read_parquet(processed_dir(ds) / "windows.parquet")
+    s, e = a["i_start"], a["i_end"]
+    lo, hi = max(0, s - 24), min(len(win), e + 12)
+    cols = [c for c in ("w", "n", "err", "warn") if c in win]
+    metric = a.get("metric")
+    mcol = f"{metric}_p95" if isinstance(metric, str) and metric.startswith("M") and f"{metric}_p95" in win else None
+    if mcol:
+        cols.append(mcol)
+    sub = win.iloc[lo:hi][cols].rename(columns={mcol: "metric"} if mcol else {})
+    if not mcol and isinstance(metric, str) and metric.startswith("T") and metric[1:].isdigit():
+        tw = pd.read_parquet(processed_dir(ds) / "template_windows.parquet", filters=[("template_id", "==", int(metric[1:]))])
+        sub = sub.merge(tw[["w", "n"]].rename(columns={"n": "metric"}), on="w", how="left").fillna({"metric": 0})
+        mcol = metric
+    ctx = records(sub)
+    ann = _read(ds, "annotations.json") or {}
+    temps = []
+    tpl = {t["id"]: t for t in (_read(ds, "templates.json") or [])}
+    for t in a.get("templates", []):
+        x = tpl.get(t["id"], {})
+        temps.append({**t, "components": x.get("components", []), "count": x.get("count"),
+                      "n_error": x.get("n_error"), "annotation": ann.get(str(t["id"]))})
+    by_id = {x["id"]: x for x in _read(ds, "anomalies.json") or []}
+    def brief_of(i):  # noqa: E306
+        b = by_id.get(i)
+        return {"id": i, "title": b["title"], "start": b["start"], "severity": b["severity"],
+                "detector": b["detector"]} if b else {"id": i}
+    inc = None
+    if a.get("incident"):
+        inc = next((x for x in _read(ds, "incidents.json") or [] if x["id"] == a["incident"]), None)
+    return {
+        **a,
+        "how": {"detector": a["detector"], "summary": DETECTOR_INFO.get(a["detector"]),
+                "rule": RULES.get(a["detector"]) or DETECTOR_INFO.get(a["detector"]),
+                "baseline_windows": K, "window": DATASETS[ds]["window"]},
+        "templates": temps,
+        "context": {"rows": ctx, "from": lo, "i_start": s, "i_end": e, "metric": metric if mcol else None,
+                    "series": ("metric" if mcol else {"err": "err", "warn": "warn", "n": "n"}.get(metric, "err"))},
+        "corroborated": [brief_of(x["id"]) for x in by_id.values()
+                         if x["id"] != a["id"] and x["detector"] in a.get("corroborated_by", [])
+                         and x["i_start"] <= e + 1 and x["i_end"] >= s - 1][:6],
+        "precedes_detail": [{**p, **brief_of(p["id"])} for p in a.get("precedes", [])],
+        "related_detail": [{**r, **brief_of(r["id"])} for r in a.get("related", [])],
+        "incident_detail": inc,
+        "lines": anomaly_lines(ds, a["id"]),
+    }
+
+
+def incident_detail(ds: str, iid: str):
+    inc = next((x for x in _read(ds, "incidents.json") or [] if x["id"] == iid), None)
+    if not inc:
+        return None
+    by_id = {x["id"]: x for x in _read(ds, "anomalies.json") or []}
+    members = []
+    for aid in inc["anomalies"]:
+        a = by_id.get(aid)
+        if a:
+            members.append({k: a.get(k) for k in ("id", "detector", "title", "start", "end", "severity", "z", "value",
+                                                   "baseline", "ratio", "metric", "corroborated_by", "skeptic",
+                                                   "history", "session_count")}
+                           | {"template": (a.get("templates") or [{}])[0]})
+    return {**inc, "members": members, "advice": next(
+        (r for r in ((_read(ds, "advice.json") or {}).get("recommendations") or []) if r.get("incident") == iid), None)}
+
+
+def template_detail(ds: str, tid: int):
+    t = next((x for x in templates(ds) if x["id"] == tid), None)
+    if not t:
+        return None
+    anoms = [{"id": a["id"], "title": a["title"], "start": a["start"], "severity": a["severity"]}
+             for a in _read(ds, "anomalies.json") or [] if any(x["id"] == tid for x in a.get("templates", [])[:3])]
+    return {**t, "anomalies": anoms[:30], "anomaly_count": len(anoms),
+            "series": template_series(ds, tid), "lines": lines(ds, template_ids=[tid], limit=8)}
+
+
+def metric_detail(ds: str, mid: str):
+    m = next((x for x in metrics(ds) if x["id"] == mid), None)
+    if not m:
+        return None
+    win = pd.read_parquet(processed_dir(ds) / "windows.parquet")
+    col = f"{mid}_p95"
+    series = records(win[["w", col]].rename(columns={col: "v"})) if col in win else []
+    anoms = [{"id": a["id"], "title": a["title"], "start": a["start"], "severity": a["severity"]}
+             for a in _read(ds, "anomalies.json") or [] if a.get("metric") == mid]
+    return {**m, "series": series, "anomalies": anoms}
+
+
 def anomaly(ds: str, aid: str):
     for x in _read(ds, "anomalies.json") or []:
         if x["id"] == aid:
@@ -152,6 +248,67 @@ def lines(ds: str, ids: list[int] | None = None, start: str | None = None, end: 
     return records(duckdb.connect().execute(sql, params).fetchdf())
 
 
+def log_page(ds: str, at: str | None = None, after: int | None = None, before: int | None = None,
+             level: str | None = None, component: str | None = None, q: str | None = None,
+             limit: int = 200) -> dict:
+    """The raw log, page by page, in file order, with exact timestamps. Lines that are
+    evidence of an anomaly (inside its window and one of its messages, or an error
+    line inside an error spike) carry that anomaly's id."""
+    ev = f"read_parquet('{events_glob(ds)}')"
+    where, params = [], []
+    if level == "errors":
+        where.append("is_error")
+    elif level == "problems":
+        where.append("(is_error or is_warn)")
+    if component:
+        where.append("component = ?")
+        params.append(component)
+    if q:
+        where.append("content ilike ?")
+        params.append(f"%{q}%")
+    con = duckdb.connect()
+    base = list(where)
+    bparams = list(params)
+    if after is not None:
+        where.append(f"line_id > {int(after)}")
+    elif before is not None:
+        where.append(f"line_id < {int(before)}")
+    elif at:
+        where.append("ts >= ?::timestamp")
+        params.append(at)
+    order = "line_id desc" if before is not None and after is None else "line_id"
+    limit = max(1, min(int(limit), 500))
+    sql = (f"select line_id, ts, component, host, level, session_id, template_id, is_error, is_warn, content "
+           f"from {ev}{' where ' + ' and '.join(where) if where else ''} order by {order} limit {limit}")
+    df = con.execute(sql, params).fetchdf()
+    if order.endswith("desc"):
+        df = df.iloc[::-1]
+    rows = records(df)
+    total = con.execute(f"select count(*) from {ev}{' where ' + ' and '.join(base) if base else ''}", bparams).fetchone()[0]
+    # tag evidence
+    anoms = []
+    for a in _read(ds, "anomalies.json") or []:
+        anoms.append((pd.Timestamp(a["start"]), pd.Timestamp(a["end"]), a["id"], a["detector"], a["severity"],
+                      {t["id"] for t in a.get("templates", [])[:3]}, set(a.get("sessions") or [])))
+    for r in rows:
+        ts = pd.Timestamp(r["ts"])
+        tags = []
+        for st, en, aid, det, sev, tids, sess in anoms:
+            if st <= ts < en and (r["template_id"] in tids or (det in ("error_spike", "warn_spike") and (r["is_error"] or r["is_warn"]))
+                                  or (r.get("session_id") and r["session_id"] in sess)):
+                tags.append({"id": aid, "severity": sev, "detector": det})
+        r["anomalies"] = sorted(tags, key=lambda x: {"high": 0, "medium": 1, "low": 2}[x["severity"]])[:3]
+        r["ts"] = ts.isoformat(timespec="milliseconds") if ts.microsecond else ts.isoformat()
+    first = con.execute(f"select min(ts), max(ts) from {ev}").fetchone()
+    return {"lines": rows, "total": int(total), "first_ts": str(first[0]), "last_ts": str(first[1]),
+            "next": rows[-1]["line_id"] if rows else None, "prev": rows[0]["line_id"] if rows else None}
+
+
+def components_list(ds: str) -> list[str]:
+    prof = profile(ds) or {}
+    return [c["component"] for c in prof.get("components", [])][:40]
+
+
 def anomaly_lines(ds: str, aid: str, limit: int = 12) -> list[dict]:
     """Representative raw lines for an anomaly: its evidence templates inside its window,
     errors first; for session anomalies, the flagged sessions' own lines."""
@@ -166,9 +323,18 @@ def anomaly_lines(ds: str, aid: str, limit: int = 12) -> list[dict]:
     # evidence templates are ordered by relevance (a metric's own message first), so
     # each gets a share of the lines, most relevant first, errors before the rest
     tids = [t["id"] for t in a.get("templates", [])[:3]]
-    share = max(2, -(-limit // max(1, len(tids))))
     got: list[dict] = []
     seen: set[int] = set()
+    if a["detector"] in ("error_spike", "warn_spike"):
+        # the counted lines themselves: errors (or warnings) inside the flagged windows
+        for x in lines(ds, start=a["start"], end=a["end"], errors_only=True, limit=limit // 2 + 1):
+            got.append(x)
+            seen.add(x["line_id"])
+        limit_left = limit - len(got)
+        tids = tids[:2]
+    else:
+        limit_left = limit
+    share = max(2, -(-limit_left // max(1, len(tids))))
     for tid in tids:
         for errors in (True, False):
             if sum(1 for g in got if g["template_id"] == tid) >= share:

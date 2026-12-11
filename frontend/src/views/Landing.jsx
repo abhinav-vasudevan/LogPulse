@@ -5,7 +5,7 @@ import clsx from 'clsx'
 import { Button, Card, CardHead, Wordmark } from '../components/ui'
 import { TerrainFlat } from '../components/landing/TerrainFlat'
 import { CH, CHAPTER_COUNT } from '../components/landing/chapters'
-import { AgentGraph } from './LiveRun'
+import { AgentGraph, usd } from './LiveRun'
 import { fmtInt, fmtPct, useData } from '../lib/hooks'
 import { useLenis, useMediaQuery } from '../lib/lenis'
 import { useStore } from '../store/useStore'
@@ -73,6 +73,9 @@ function TopNav({ ds }) {
             <span className={clsx('w-1.5 h-1.5 rounded-full', connected ? 'bg-signal pulse-dot' : 'bg-fault')} />
             {connected ? 'Agents online' : 'Backend offline'}
           </span>
+          <a href="#/new" className="hidden sm:inline-flex no-underline">
+            <Button variant="quiet" size="sm">Upload log</Button>
+          </a>
           <a href={consoleHref(ds, 'live')} className="hidden sm:inline-flex no-underline">
             <Button variant="quiet" size="sm">Live run</Button>
           </a>
@@ -351,6 +354,7 @@ function SessionLedger() {
   const events = useStore((s) => s.events)
   const runs = useStore((s) => s.runs)
   const { data: audit } = useData('/audit?limit=5000')
+  const { data: use } = useData('/usage')
   const done = Object.values(runs).filter((r) => r.status === 'done').length
   const rows = [
     ['Runs completed', done],
@@ -358,7 +362,10 @@ function SessionLedger() {
     ['Tokens processed', fmtInt(llm.tokensIn + llm.tokensOut)],
     ['Events on the ledger', fmtInt(audit?.events?.length ?? events.length)],
     ['Chain check', audit?.chain ? (audit.chain.ok ? 'intact' : 'broken') : '—'],
-    ['Cost of this session', '$0.00'],
+    ['Model calls to date', use ? fmtInt(use.total.calls) : '—'],
+    ['Energy cost to date', use ? usd(use.total.energy_usd) : '—'],
+    ['Cloud-equivalent to date', use ? usd(use.total.cloud_usd) : '—'],
+    ['Cloud bill', '$0.00'],
   ]
   return (
     <div>
@@ -371,7 +378,7 @@ function SessionLedger() {
         ))}
       </dl>
       <p className="mt-4 text-[13px] text-ink-3">
-        Read from the live event stream and the API’s hash-chained ledger: no seeded numbers. The model is local, so a run costs nothing.
+        Read from the live event stream and the API’s hash-chained ledger: no seeded numbers. The model is local, so there is no cloud bill; energy is model time × machine power × electricity price, and cloud-equivalent prices the same tokens on a hosted model.
       </p>
     </div>
   )

@@ -46,6 +46,7 @@ export function CardHead({ fig, title, note, right, className }) {
 const BUTTON = {
   ink: 'bg-ink text-paper hover:bg-[#2c2f33] shadow-[0_8px_16px_-10px_rgb(26_28_30/0.7)]',
   signal: 'bg-signal text-white hover:bg-[#0b6158] shadow-[0_8px_16px_-10px_rgb(14_116_105/0.7)]',
+  danger: 'bg-fault text-white hover:bg-[#931a41] shadow-[0_8px_16px_-10px_rgb(176_32_78/0.8)]',
   line: 'bg-sheet text-ink border border-rule-2 hover:border-ink/45 hover:bg-white',
   quiet: 'text-ink-2 hover:text-ink hover:bg-ink/[0.05]',
   onInk: 'text-paper border border-paper/35 hover:bg-paper/10 hover:border-paper/60',
@@ -82,14 +83,28 @@ export function Tag({ tone = 'ink', children, className, ...rest }) {
   )
 }
 
+// Any text with evidence ids in it: each id becomes a clickable citation.
+const ID_RE = /\b(A-\d{4}|I-\d{3}|[TM]\d+)\b/g
+export function Linked({ text, ds }) {
+  if (!text) return null
+  const parts = []
+  let last = 0
+  for (const m of text.matchAll(ID_RE)) {
+    if (m.index > last) parts.push(text.slice(last, m.index))
+    parts.push(<Cite key={m.index} id={m[0]} ds={ds} className="mx-0.5 align-baseline" />)
+    last = m.index + m[0].length
+  }
+  parts.push(text.slice(last))
+  return <>{parts}</>
+}
+
 export const SEVERITY_TONE = { high: 'fault', medium: 'amber', low: 'ink' }
 
 // A citation chip: every evidence id in an AI statement becomes a link to its proof.
-export function Cite({ id, ds }) {
-  const kind = id.startsWith('A-') ? 'anomalies' : id.startsWith('T') ? 'templates' : 'explore'
+export function Cite({ id, ds, className }) {
   return (
-    <a href={`#/${ds}/${kind}?focus=${encodeURIComponent(id)}`}
-      className="num inline-flex items-center h-[20px] px-1.5 rounded-[4px] border border-signal/35 bg-signal-wash text-signal text-[10.5px] no-underline hover:border-signal hover:bg-signal/15 transition-colors">
+    <a href={`#/${ds}/evidence?focus=${encodeURIComponent(id)}`} title={`Open the evidence for ${id}`}
+      className={`num inline-flex items-center h-[20px] px-1.5 rounded-[4px] border border-signal/35 bg-signal-wash text-signal text-[10.5px] no-underline hover:border-signal hover:bg-signal/15 transition-colors ${className || ''}`}>
       {id}
     </a>
   )
@@ -121,14 +136,14 @@ export function Empty({ title, children, action }) {
 
 export const STATUS_COLOR = {
   running: 'var(--color-signal)', done: 'var(--color-ink)', failed: 'var(--color-fault)',
-  stopped: 'var(--color-amber)', idle: 'var(--color-ink-3)',
+  stopped: 'var(--color-amber)', idle: 'var(--color-ink-3)', waiting: 'var(--color-amber)',
 }
 
 export function Status({ status, label }) {
   const c = STATUS_COLOR[status] || 'var(--color-ink-3)'
   return (
     <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium" style={{ color: c }}>
-      <span className={clsx('w-2 h-2 rounded-full flex-none', status === 'running' && 'pulse-dot')}
+      <span className={clsx('w-2 h-2 rounded-full flex-none', (status === 'running' || status === 'waiting') && 'pulse-dot')}
         style={{ background: status === 'idle' ? 'transparent' : c, border: `1.5px solid ${c}` }} />
       {label ?? status}
     </span>

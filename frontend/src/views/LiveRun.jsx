@@ -1,11 +1,13 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
 import { AnimatePresence, motion } from 'framer-motion'
-import { ArrowRight, CircleStop, Cpu, Gavel, Play, Radio } from 'lucide-react'
-import { Button, Card, CardHead, Empty, Reading, Status, STATUS_COLOR, Tag } from '../components/ui'
+import { ArrowDown, ArrowRight, Check, CircleStop, Cpu, Gavel, Play, Radio, UserCheck, X as XIcon } from 'lucide-react'
+import { Button, Card, CardHead, Empty, Linked, Reading, Status, STATUS_COLOR, Tag } from '../components/ui'
 import { fmtInt, fmtMs, useData } from '../lib/hooks'
-import { runDataset, stopDataset } from '../lib/api'
+import { money, useLiveCost } from '../lib/cost'
+import { runDataset, stopDataset, submitReview } from '../lib/api'
 import { useStore } from '../store/useStore'
+import { Recommendation } from './Evidence'
 
 const NONE = {}
 const pretty = (s) => s.replace(/_/g, ' ')
@@ -16,6 +18,7 @@ function useClock(running) {
   const [now, setNow] = useState(() => Date.now() / 1000)
   useEffect(() => {
     if (!running) return undefined
+    setNow(Date.now() / 1000)
     const t = setInterval(() => setNow(Date.now() / 1000), 1000)
     return () => clearInterval(t)
   }, [running])
@@ -32,9 +35,12 @@ const fmtClock = (s) => {
 
 const W = 118, H = 58, CY = 165
 const VBW = 1250                       // viewBox width
+const VBH = 545
 const DX = 300                         // detector column
-const X = { scout: 10, baseline: 150, triage: 490, annotate: 630, skeptic: 770, correlate: 910, right: 1080 }
+const X = { scout: 10, baseline: 150, triage: 490, annotate: 630, skeptic: 770, correlate: 910, oracle: 1060, right: 150 }
 const RW = 140                         // width of the brief / verify column
+const R2 = 402                         // second row: briefing, advice, human review
+const BY = 345, VY = 462
 const MAIN = {
   scout: { x: X.scout, y: CY - H / 2, num: 'I', agent: 'Scout', job: 'parse logs' },
   baseline: { x: X.baseline, y: CY - H / 2, num: 'II', agent: 'Cartographer', job: 'baselines' },
@@ -42,8 +48,11 @@ const MAIN = {
   annotate: { x: X.annotate, y: CY - H / 2, num: 'II', agent: 'Cartographer', job: 'explain templates' },
   skeptic: { x: X.skeptic, y: CY - H / 2, num: 'IV', agent: 'Skeptic', job: 'argue it is benign' },
   correlate: { x: X.correlate, y: CY - H / 2, num: 'V', agent: 'Correlator', job: 'group into incidents' },
-  brief: { x: X.right, y: 100 - H / 2, w: RW, num: 'III', agent: 'Sentinel', job: 'write briefing' },
-  verify: { x: X.right, y: 215 - H / 2, w: RW, num: '—', agent: 'Verifier', job: 'check evidence' },
+  oracle: { x: X.oracle, y: CY - H / 2, num: 'VI', agent: 'Oracle', job: 'forecast failures' },
+  brief: { x: X.right, y: BY, w: RW, num: 'III', agent: 'Sentinel', job: 'write briefing' },
+  verify: { x: X.right, y: VY, w: RW, num: '—', agent: 'Verifier', job: 'check evidence' },
+  advise: { x: 440, y: R2, w: 130, num: 'VII', agent: 'Advisor', job: 'recommend actions' },
+  review: { x: 660, y: R2, w: 150, num: 'H', agent: 'Human reviewer', job: 'approve or reject' },
 }
 const DW = 150, DH = 28, DGAP = 36
 
@@ -52,12 +61,12 @@ function GraphNode({ n, status, active }) {
   const c = STATUS_COLOR[status] || STATUS_COLOR.idle
   return (
     <g>
-      {status === 'running' && (
+      {(status === 'running' || status === 'waiting') && (
         <rect x={n.x - 4} y={n.y - 4} width={w + 8} height={H + 8} rx={12} fill="none"
-          stroke="var(--color-signal)" strokeWidth={1.5} className="pulse-dot" />
+          stroke={status === 'waiting' ? 'var(--color-amber)' : 'var(--color-signal)'} strokeWidth={1.5} className="pulse-dot" />
       )}
       <rect x={n.x} y={n.y} width={w} height={H} rx={8}
-        fill={status === 'running' ? 'rgb(14 116 105 / 0.1)' : status === 'idle' || !status ? '#fbfaf4' : 'var(--color-sheet)'}
+        fill={status === 'running' ? 'rgb(14 116 105 / 0.1)' : status === 'waiting' ? 'rgb(192 106 0 / 0.12)' : status === 'idle' || !status ? '#fbfaf4' : 'var(--color-sheet)'}
         stroke={c} strokeWidth={status === 'running' || active ? 2 : 1.2}
         strokeDasharray={!status || status === 'idle' ? '4 3' : undefined} />
       <text x={n.x + 10} y={n.y + 18} className="num" fontSize={10} fill="var(--color-ink-3)">{n.num}</text>
@@ -83,9 +92,10 @@ export function AgentGraph({ ds, detectors, runEvents, runStatus }) {
   const st = (k) => agents[k]?.status || 'idle'
   const dets = detectors.map((name, i) => ({ name, x: DX, y: CY - ((detectors.length * DGAP - 8) / 2) + i * DGAP }))
   const detStatus = (name) => st(`detect:${name}`)
-  const edge = (a, b) => (a === 'done' && b === 'running' ? 'flow' : a === 'done' && b !== 'idle' ? 'done' : 'idle')
+  const edge = (a, b) => (a === 'done' && (b === 'running' || b === 'waiting') ? 'flow' : a === 'done' && b !== 'idle' ? 'done' : 'idle')
   const retried = runEvents.some((e) => e.type === 'handoff' && e.from === 'verify' && e.to === 'brief')
-  const published = runStatus === 'done' || runEvents.some((e) => e.type === 'handoff' && e.to === 'dashboard')
+  const rethought = runEvents.some((e) => e.type === 'handoff' && e.from === 'review' && e.to === 'advise')
+  const published = runEvents.some((e) => e.type === 'handoff' && e.to === 'dashboard')
   const last = runEvents.find((e) => e.type === 'handoff')
   const allDet = detectors.length && detectors.every((n) => detStatus(n) === 'done') ? 'done'
     : detectors.some((n) => detStatus(n) === 'running') ? 'running' : 'idle'
@@ -98,8 +108,8 @@ export function AgentGraph({ ds, detectors, runEvents, runStatus }) {
           {['running', 'done', 'stopped', 'failed'].map((k) => <Status key={k} status={k} />)}
         </span>} />
       <div className="px-3 pt-2 pb-3 overflow-x-auto">
-        <svg viewBox={`0 0 ${VBW} 330`} className="w-full min-w-[900px] h-auto" role="img"
-          aria-label="Agent graph: Scout, Cartographer, eight parallel detectors, Sentinel triage, Cartographer annotation, Skeptic, Correlator, Sentinel briefing and Verifier">
+        <svg viewBox={`0 0 ${VBW} ${VBH}`} className="w-full min-w-[900px] h-auto" role="img"
+          aria-label="Agent graph: Scout, Cartographer, eight parallel detectors, Sentinel triage, Cartographer annotation, Skeptic, Correlator, Oracle, Sentinel briefing, Verifier, Advisor and the human reviewer">
           <defs>
             {[['idle', 'rgb(26 28 30 / 0.3)'], ['done', '#1a1c1e'], ['flow', '#0e7469'], ['retry', '#c06a00']].map(([k, c]) => (
               <marker key={k} id={`arrow-${k}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
@@ -118,11 +128,18 @@ export function AgentGraph({ ds, detectors, runEvents, runStatus }) {
           {[['triage', 'annotate'], ['annotate', 'skeptic'], ['skeptic', 'correlate']].map(([a, b]) => (
             <Edge key={a} d={`M${X[a] + W} ${CY}H${X[b] - 2}`} state={edge(st(a), st(b))} />
           ))}
-          <Edge d={`M${X.correlate + W} ${CY}C${X.right - 22} ${CY} ${X.right - 24} 100 ${X.right - 2} 100`} state={edge(st('correlate'), st('brief'))} />
-          <Edge d={`M${X.right + 45} ${100 + H / 2}V${215 - H / 2 - 2}`} state={edge(st('brief'), st('verify'))} />
-          <Edge d={`M${X.right + 100} ${215 - H / 2}V${100 + H / 2 + 2}`} state={retried ? (st('brief') === 'running' ? 'flow' : 'done') : 'idle'} retry />
-          <text x={X.right + 108} y={162} fontSize={9.5} fill={retried ? 'var(--color-amber-ink)' : 'var(--color-ink-3)'}>retry</text>
-          <Edge d={`M${X.right + RW / 2} ${215 + H / 2}V${288}`} state={published ? 'done' : st('verify') === 'running' ? 'flow' : 'idle'} />
+          <Edge d={`M${X.correlate + W} ${CY}H${X.oracle - 2}`} state={edge(st('correlate'), st('oracle'))} />
+          <Edge d={`M${X.oracle + W / 2} ${CY + H / 2}V${324}H${X.right + RW / 2}V${BY - 2}`} state={edge(st('oracle'), st('brief'))} />
+          <text x={X.right + RW / 2 + 8} y={318} fontSize={9.5} fill="var(--color-ink-3)">then the briefing, the advice and a human decision</text>
+          <Edge d={`M${X.right + 45} ${BY + H}V${VY - 2}`} state={edge(st('brief'), st('verify'))} />
+          <Edge d={`M${X.right + 100} ${VY}V${BY + H + 2}`} state={retried ? (st('brief') === 'running' ? 'flow' : 'done') : 'idle'} retry />
+          <text x={X.right + 106} y={(BY + H + VY) / 2 + 3} fontSize={9.5} fill={retried ? 'var(--color-amber-ink)' : 'var(--color-ink-3)'}>retry</text>
+          <Edge d={`M${X.right + RW} ${VY + H / 2}C${380} ${VY + H / 2} ${390} ${R2 + H / 2} ${MAIN.advise.x - 2} ${R2 + H / 2}`} state={edge(st('verify'), st('advise'))} />
+          <Edge d={`M${MAIN.advise.x + MAIN.advise.w} ${R2 + H / 2}H${MAIN.review.x - 2}`} state={edge(st('advise'), st('review'))} />
+          <Edge d={`M${MAIN.review.x + 40} ${R2}C${MAIN.review.x + 40} ${R2 - 44} ${MAIN.advise.x + 70} ${R2 - 44} ${MAIN.advise.x + 70} ${R2 - 2}`}
+            state={rethought ? (st('advise') === 'running' ? 'flow' : 'done') : 'idle'} retry />
+          <text x={MAIN.review.x - 50} y={R2 - 40} fontSize={9.5} textAnchor="middle" fill={rethought ? 'var(--color-amber-ink)' : 'var(--color-ink-3)'}>reject + note: rethink</text>
+          <Edge d={`M${MAIN.review.x + MAIN.review.w} ${R2 + H / 2}H${878}`} state={published ? 'done' : st('review') === 'waiting' ? 'flow' : 'idle'} />
 
           {Object.entries(MAIN).map(([k, n]) => <GraphNode key={k} n={n} status={st(k)} active={last?.to === k} />)}
 
@@ -147,11 +164,11 @@ export function AgentGraph({ ds, detectors, runEvents, runStatus }) {
           </text>
 
           <g>
-            <rect x={X.right} y={288} width={RW} height={30} rx={15}
+            <rect x={880} y={R2 + H / 2 - 15} width={190} height={30} rx={15}
               fill={published ? 'var(--color-ink)' : '#fbfaf4'} stroke={published ? 'var(--color-ink)' : 'rgb(26 28 30 / 0.3)'}
               strokeDasharray={published ? undefined : '4 3'} />
-            <text x={X.right + RW / 2} y={307} fontSize={11} textAnchor="middle" fill={published ? 'var(--color-paper)' : 'var(--color-ink-3)'}>
-              verified briefing
+            <text x={975} y={R2 + H / 2 + 4} fontSize={11} textAnchor="middle" fill={published ? 'var(--color-paper)' : 'var(--color-ink-3)'}>
+              approved, published
             </text>
           </g>
         </svg>
@@ -170,10 +187,48 @@ export function AgentGraph({ ds, detectors, runEvents, runStatus }) {
 
 // ---------------------------------------------------------------- now working
 
+// The model's output so far. Follows new text while you are at the bottom;
+// scroll up to read and it stays put until you jump back to the latest.
+function StreamBox({ text, done }) {
+  const ref = useRef(null)
+  const stick = useRef(true)   // follow new text; only a scroll by the reader turns it off
+  const ours = useRef(-1)      // scrollTop we set ourselves, so our own scroll events are ignored
+  const [away, setAway] = useState(false)
+  const toBottom = () => {
+    const el = ref.current
+    if (!el) return
+    el.scrollTop = el.scrollHeight
+    ours.current = el.scrollTop
+  }
+  useLayoutEffect(() => { if (stick.current) toBottom() }, [text])
+  const onScroll = () => {
+    const el = ref.current
+    if (Math.abs(el.scrollTop - ours.current) < 2) return
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 24
+    stick.current = atBottom
+    setAway(!atBottom)
+  }
+  const jump = () => { stick.current = true; setAway(false); toBottom() }
+  return (
+    <div className="relative mt-2">
+      <pre ref={ref} onScroll={onScroll} tabIndex={0} aria-label="Model output"
+        className="h-[220px] resize-y min-h-[120px] overflow-y-auto overscroll-contain rounded-[6px] bg-ink text-[#d9f2ee] px-3 py-2.5 text-[11.5px] leading-[1.55] whitespace-pre-wrap break-words font-mono focus:outline-none focus-visible:ring-2 focus-visible:ring-signal">
+        {text || ' '}{!done && <span className="caret">▍</span>}
+      </pre>
+      {away && (
+        <button type="button" onClick={jump}
+          className="absolute bottom-2.5 right-4 h-7 px-2.5 rounded-full bg-paper/95 text-ink text-[11.5px] font-medium flex items-center gap-1 shadow">
+          <ArrowDown size={12} /> {done ? 'Jump to end' : 'Jump to latest'}
+        </button>
+      )}
+    </div>
+  )
+}
+
 function NowWorking({ ds, running }) {
   const agents = useStore((s) => s.agents[ds] ?? NONE)
   const stream = useStore((s) => s.stream[ds])
-  const active = Object.entries(agents).filter(([, a]) => a.status === 'running')
+  const active = Object.entries(agents).filter(([, a]) => a.status === 'running' || a.status === 'waiting')
   const label = (k) => {
     const [node, det] = k.split(':')
     const n = MAIN[node]
@@ -199,18 +254,23 @@ function NowWorking({ ds, running }) {
           <div>
             <div className="flex items-baseline justify-between gap-3 text-[12px]">
               <span className="font-medium text-ink">
-                {stream.agent} is {stream.node === 'brief' ? `writing the briefing${stream.round > 1 ? ` (draft ${stream.round})` : ''}` : 'explaining templates'}
+                {stream.done ? `Last output: ${stream.agent}, ` : `${stream.agent} is `}
+                {stream.node === 'brief'
+                  ? `${stream.done ? 'briefing' : 'writing the briefing'}${stream.round > 1 ? ` (draft ${stream.round})` : ''}`
+                  : stream.node === 'advise'
+                    ? `${stream.done ? 'recommendations' : 'recommending actions'}${stream.round > 1 ? ` (rethink ${stream.round - 1})` : ''}`
+                    : stream.done ? 'template meanings' : 'explaining templates'}
               </span>
               <span className="num text-ink-3">
-                {stream.waiting_s != null
+                {!stream.done && stream.waiting_s != null
                   ? `reading the prompt · ${stream.waiting_s.toFixed(0)} s`
-                  : `${fmtInt(stream.tokens_out)} tokens${stream.tps ? ` · ${stream.tps} tok/s` : ''}`}
+                  : `${fmtInt(stream.tokens_out)} tokens${!stream.done && stream.tps ? ` · ${stream.tps} tok/s` : ''}`}
               </span>
             </div>
-            <pre className="mt-2 h-[132px] overflow-hidden rounded-[6px] bg-ink text-[#d9f2ee] px-3 py-2.5 text-[11.5px] leading-[1.55] whitespace-pre-wrap break-words font-mono flex flex-col justify-end">
-              <span>{stream.tail || ' '}<span className="caret">▍</span></span>
-            </pre>
-            <p className="mt-1.5 text-[11px] text-ink-3">{stream.model} on this machine, streamed token by token. Not stored in the ledger.</p>
+            <StreamBox key={`${stream.run_id}-${stream.seq}`} text={stream.text} done={stream.done} />
+            <p className="mt-1.5 text-[11px] text-ink-3">
+              {stream.trimmed && 'Earlier output trimmed. '}{stream.model} on this machine, streamed token by token. Not stored in the ledger.
+            </p>
           </div>
         )}
       </div>
@@ -218,35 +278,62 @@ function NowWorking({ ds, running }) {
   )
 }
 
-// ---------------------------------------------------------------- tokens and cost
+// ---------------------------------------------------------------- human review gate
 
-const RATES_KEY = 'logpulse.rates'
-const DEFAULT_RATES = { in: 0.15, out: 0.6 } // USD per million tokens, a small hosted model
-
-function useRates() {
-  const [rates, setRates] = useState(() => {
-    try { return { ...DEFAULT_RATES, ...JSON.parse(localStorage.getItem(RATES_KEY) || '{}') } } catch { return DEFAULT_RATES }
-  })
-  const update = (k, v) => {
-    const next = { ...rates, [k]: Math.max(0, Number(v) || 0) }
-    setRates(next)
-    localStorage.setItem(RATES_KEY, JSON.stringify(next))
+export function ReviewPanel({ ds }) {
+  const pending = useStore((s) => s.review[ds])
+  const { data: advice } = useData(pending ? `/datasets/${ds}/advice` : null, [pending?.round])
+  const { data: brief } = useData(pending ? `/datasets/${ds}/brief` : null)
+  const { data: fc } = useData(pending ? `/datasets/${ds}/forecast` : null)
+  const [note, setNote] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState(null)
+  if (!pending) return null
+  const send = (approve) => {
+    if (!approve && !note.trim()) { setErr('Write a note so the Advisor knows what to change.'); return }
+    setBusy(true); setErr(null)
+    submitReview(ds, approve, note.trim() || null).then(() => setNote('')).catch((e) => setErr(e.message)).finally(() => setBusy(false))
   }
-  return [rates, update]
+  return (
+    <Card className="border-amber/60 shadow-[0_0_0_3px_rgb(192_106_0/0.15)]">
+      <CardHead fig={<UserCheck size={13} className="text-amber pulse-dot" />} title="Your decision: approve the recommended actions?"
+        note={`The agents have paused (LangGraph interrupt) and wait for you. Round ${pending.round}. Approve to publish, or reject with a note and the Advisor rethinks.`} />
+      <div className="px-5 py-4 grid gap-5 lg:grid-cols-[minmax(0,1fr)_320px]">
+        <div className="min-w-0">
+          {advice?.summary && <p className="font-display text-[1.15rem] leading-snug font-medium mb-3"><Linked text={advice.summary} ds={ds} /></p>}
+          <ol className="flex flex-col gap-3">
+            {(advice?.recommendations || []).map((r, i) => <li key={i}><Recommendation r={r} ds={ds} /></li>)}
+          </ol>
+          {advice?.dropped?.length > 0 && <p className="mt-3 text-[11.5px] text-ink-3">{advice.dropped.length} model suggestion(s) failed the evidence check and were replaced by playbook rules.</p>}
+        </div>
+        <div className="flex flex-col gap-3 text-[12.5px]">
+          {brief?.headline && <div><p className="text-ink-3 text-[11.5px]">Briefing</p><p className="leading-snug">{brief.headline}</p></div>}
+          {fc?.trained && <div><p className="text-ink-3 text-[11.5px]">Forecast</p><p className="leading-snug">{fc.question} Risk now <b className="num">{fc.now.risk.toFixed(2)}</b> ({fc.now.level}).</p></div>}
+          <textarea value={note} onChange={(e) => setNote(e.target.value)} rows={3} placeholder="Note for the Advisor (needed to reject), e.g. 'restarting KERNEL is not allowed, suggest a diagnostic step first'"
+            className="w-full rounded-[6px] border border-rule-2 bg-paper px-2.5 py-2 text-[12.5px] leading-snug" />
+          {err && <p className="text-fault text-[12px]">{err}</p>}
+          <div className="flex gap-2">
+            <Button variant="signal" onClick={() => send(true)} disabled={busy} className="flex-1"><Check size={15} /> Approve</Button>
+            <Button variant="danger" onClick={() => send(false)} disabled={busy} className="flex-1"><XIcon size={15} /> Reject + rethink</Button>
+          </div>
+        </div>
+      </div>
+    </Card>
+  )
 }
 
-const usd = (x) => (x < 0.01 && x > 0 ? `$${x.toFixed(5)}` : `$${x.toFixed(2)}`)
+// ---------------------------------------------------------------- tokens and cost
+
+export const usd = money
 
 function Usage({ ds }) {
   const usage = useStore((s) => s.usage[ds])
-  const session = useStore((s) => s.llm)
   const stream = useStore((s) => s.stream[ds])
-  const [rates, setRate] = useRates()
-  const live = stream?.tokens_out || 0
+  const cost = useLiveCost(ds)
+  const hw = cost.rates
+  const live = stream && !stream.done ? stream.tokens_out || 0 : 0
   const tin = usage?.tokensIn || 0
   const tout = (usage?.tokensOut || 0) + live
-  const cloud = (tin * rates.in + tout * rates.out) / 1e6
-  const sessionCloud = (session.tokensIn * rates.in + (session.tokensOut + live) * rates.out) / 1e6
   return (
     <Card>
       <CardHead fig={<Cpu size={12} />} title="Tokens and cost" note="This run, counted live as the model writes." />
@@ -254,8 +341,10 @@ function Usage({ ds }) {
         <div className="grid grid-cols-2 gap-3">
           <div>
             <p className="text-[11.5px] text-ink-3">Tokens in</p>
-            <p className="num text-[24px] font-semibold leading-tight">{fmtInt(tin)}</p>
-            {live > 0 && <p className="text-[10.5px] text-ink-3 leading-tight">prompt counted when the call returns</p>}
+            <p className="num text-[24px] font-semibold leading-tight">
+              {fmtInt(tin)}{live > 0 && stream.prompt_est > 0 && <span className="ml-1 text-[11px] text-signal align-middle">+~{fmtInt(stream.prompt_est)} est.</span>}
+            </p>
+            {live > 0 && <p className="text-[10.5px] text-ink-3 leading-tight">prompt estimated now, exact when the call returns</p>}
           </div>
           <div>
             <p className="text-[11.5px] text-ink-3">Tokens out</p>
@@ -266,27 +355,29 @@ function Usage({ ds }) {
         </div>
         <div className="mt-3 flex flex-col gap-1.5">
           <Reading label="Model calls" value={fmtInt(usage?.calls || 0)} />
-          <Reading label="Speed" value={stream?.tps ? `${stream.tps} tok/s` : '—'} />
+          <Reading label="Speed" value={live && stream.tps ? `${stream.tps} tok/s` : '—'} />
           <Reading label="Model time" value={usage?.ms ? fmtMs(usage.ms) : '—'} />
         </div>
         <div className="mt-4 pt-3 border-t border-rule flex flex-col gap-1.5">
-          <Reading label="Actual cost (local model)" value="$0.00" tone="var(--color-signal)" />
-          <Reading label="Cloud-equivalent, this run" value={usd(cloud)} />
-          <Reading label="Cloud-equivalent, this session" value={usd(sessionCloud)} />
-        </div>
-        <details className="mt-3 text-[11.5px] text-ink-3">
-          <summary className="cursor-pointer select-none">Estimate rates (USD per million tokens)</summary>
-          <div className="mt-2 grid grid-cols-2 gap-2">
-            {[['in', 'Input'], ['out', 'Output']].map(([k, l]) => (
-              <label key={k} className="flex flex-col gap-1">
-                <span>{l}</span>
-                <input type="number" min="0" step="0.05" value={rates[k]} onChange={(e) => setRate(k, e.target.value)}
-                  className="num h-8 px-2 rounded-[5px] border border-rule-2 bg-paper text-ink text-[12px]" />
-              </label>
-            ))}
+          <div className="flex items-baseline justify-between">
+            <span className="text-[11.5px] text-ink-3 inline-flex items-center gap-1.5">This run{cost.ticking && <span className="w-1.5 h-1.5 rounded-full bg-signal pulse-dot" />}</span>
+            <span className="num text-[11px] text-ink-3">{fmtMs(cost.run.work_ms)} of machine work</span>
           </div>
-          <p className="mt-2 leading-snug">An estimate for comparison only: what the same tokens would cost on a hosted model at these rates.</p>
-        </details>
+          <Reading label="Energy" value={`${money(cost.run.energy)} · ${(cost.run.kwh * 1000).toFixed(2)} Wh`} tone={cost.ticking ? 'var(--color-signal)' : undefined} />
+          <Reading label="Cloud-equivalent" value={money(cost.run.cloud)} tone={cost.live ? 'var(--color-signal)' : undefined} />
+          <Reading label="Cloud bill (model runs locally)" value="$0.00" />
+        </div>
+        <div className="mt-3 pt-3 border-t border-rule flex flex-col gap-1.5">
+          <p className="text-[11.5px] text-ink-3">All runs to date{cost.all?.since ? ` (since ${new Date(cost.all.since * 1000).toLocaleDateString('en-GB')})` : ''}, kept across restarts</p>
+          <Reading label="Runs · model calls · tokens" value={cost.all ? `${fmtInt(cost.all.runs)} · ${fmtInt(cost.all.calls)} · ${fmtInt(cost.all.tokens)}` : '—'} />
+          <Reading label="Energy" value={cost.all ? `${money(cost.all.energy)} · ${cost.all.kwh.toFixed(3)} kWh` : '—'} />
+          <Reading label="Cloud-equivalent" value={cost.all ? money(cost.all.cloud) : '—'} />
+        </div>
+        <p className="mt-3 text-[11px] text-ink-3 leading-snug">
+          Energy: machine working time × {hw.watts} W × ${hw.kwh_price}/kWh, ticking every second a run works (waits for a human are not counted).
+          Cloud-equivalent: the same tokens on a hosted model at ${hw.rate_in} in / ${hw.rate_out} out per million, growing as the model writes.
+          Set with LOGPULSE_WATTS, LOGPULSE_KWH_PRICE, LOGPULSE_RATE_IN, LOGPULSE_RATE_OUT.
+        </p>
       </div>
     </Card>
   )
@@ -306,7 +397,7 @@ function FeedItem({ ev }) {
           <span className="font-medium">{ev.to_agent}{ev.detector ? '' : ''}</span>
           {ev.detector && <Tag className="h-[19px]">{pretty(ev.detector)}</Tag>}
         </p>
-        <p className="text-[12.5px] text-ink-2 leading-snug">{ev.what}</p>
+        <p className="text-[12.5px] text-ink-2 leading-snug"><Linked text={ev.what} ds={ev.dataset} /></p>
       </>
     )
   } else if (ev.type === 'decision') {
@@ -315,9 +406,9 @@ function FeedItem({ ev }) {
         <p className="flex flex-wrap items-center gap-1.5 text-[13px]">
           <Gavel size={13} className="text-amber" />
           <span className="font-medium">{ev.agent}</span> decided
-          <Tag tone={ev.decision === 'send back' || ev.decision.includes('drop') ? 'amber' : 'signal'} className="h-[19px]">{ev.decision}</Tag>
+          <Tag tone={ev.decision.startsWith('rejected') ? 'fault' : ev.decision === 'send back' || ev.decision.includes('drop') || ev.decision === 'rethought' ? 'amber' : 'signal'} className="h-[19px]">{ev.decision}</Tag>
         </p>
-        <p className="text-[12.5px] text-ink-2 leading-snug">{ev.why}</p>
+        <p className="text-[12.5px] text-ink-2 leading-snug"><Linked text={ev.why} ds={ev.dataset} /></p>
       </>
     )
   } else if (ev.type === 'llm_call') {
@@ -326,6 +417,12 @@ function FeedItem({ ev }) {
         <span className="font-medium text-ink">{ev.agent}</span> model call {ev.ok ? 'returned' : 'failed'} ·{' '}
         <span className="num">{fmtInt(ev.tokens_in)} in / {fmtInt(ev.tokens_out)} out · {fmtMs(ev.ms)}</span>
         {ev.error && <span className="text-fault"> · {ev.error}</span>}
+      </p>
+    )
+  } else if (ev.type === 'review_request') {
+    body = (
+      <p className="flex flex-wrap items-center gap-1.5 text-[13px] font-semibold text-amber-ink">
+        <UserCheck size={14} /> Paused for a human decision on {ev.actions} recommended actions (round {ev.round})
       </p>
     )
   } else if (ev.type.startsWith('run_')) {
@@ -339,13 +436,13 @@ function FeedItem({ ev }) {
       <p className="text-[12.5px] text-ink-2">
         <span className="font-medium text-ink">{ev.agent}</span> {verb}
         {ev.detector && <> · {pretty(ev.detector)}</>}
-        {ev.summary && <> · {ev.summary}</>}
+        {ev.summary && <> · <Linked text={ev.summary} ds={ev.dataset} /></>}
         {ev.error && <span className="text-fault"> · {ev.error}</span>}
         {ev.ms > 0 && <span className="num text-ink-3"> · {fmtMs(ev.ms)}</span>}
       </p>
     )
   }
-  const dot = { handoff: 'bg-signal', decision: 'bg-amber', agent_fail: 'bg-fault', run_fail: 'bg-fault', run_cancelled: 'bg-amber' }[ev.type] || 'bg-ink/40'
+  const dot = { handoff: 'bg-signal', decision: 'bg-amber', review_request: 'bg-amber', agent_fail: 'bg-fault', run_fail: 'bg-fault', run_cancelled: 'bg-amber' }[ev.type] || 'bg-ink/40'
   return (
     <motion.li layout="position" initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
@@ -359,7 +456,7 @@ function FeedItem({ ev }) {
 
 const FILTERS = {
   all: () => true,
-  talk: (e) => e.type === 'handoff' || e.type === 'decision' || e.type.startsWith('run_'),
+  talk: (e) => e.type === 'handoff' || e.type === 'decision' || e.type === 'review_request' || e.type.startsWith('run_'),
   model: (e) => e.type === 'llm_call',
 }
 
@@ -399,6 +496,7 @@ export default function LiveRun({ ds }) {
   const allEvents = useStore((s) => s.events)
   const { data: topo } = useData('/topology')
   const running = run?.status === 'running'
+  const reviewing = useStore((s) => !!s.review[ds])
   const now = useClock(running)
   const [error, setError] = useState(null)
   const [stopping, setStopping] = useState(false)
@@ -423,7 +521,7 @@ export default function LiveRun({ ds }) {
         <div>
           <p className="text-[12px] font-medium text-ink-3">Live run · {d?.title ?? ds}</p>
           <h1 className="mt-1 font-display text-[clamp(1.9rem,3vw,2.6rem)] leading-none font-semibold flex items-center gap-3">
-            {running ? 'Agents at work' : run?.status === 'stopped' ? 'Stopped by you' : run?.status === 'failed' ? 'Run failed' : run?.status === 'done' ? 'Run complete' : 'Ready to run'}
+            {running && reviewing ? 'Waiting for your decision' : running ? 'Agents at work' : run?.status === 'stopped' ? 'Stopped by you' : run?.status === 'failed' ? 'Run failed' : run?.status === 'done' ? 'Run complete' : 'Ready to run'}
             {running && <span className="w-3 h-3 rounded-full bg-signal pulse-dot" />}
           </h1>
           <p className="mt-2 text-[13px] text-ink-2 flex flex-wrap gap-x-3">
@@ -434,8 +532,7 @@ export default function LiveRun({ ds }) {
         </div>
         <div className="flex items-center gap-2">
           {running ? (
-            <Button onClick={stop} disabled={stopping}
-              className="bg-fault text-white hover:bg-[#931a41] shadow-[0_8px_16px_-10px_rgb(176_32_78/0.8)] h-11 px-5 text-[14px]">
+            <Button variant="danger" onClick={stop} disabled={stopping} className="h-11 px-5 text-[14px]">
               <CircleStop size={17} /> {stopping ? 'Stopping…' : 'Stop the agents'}
             </Button>
           ) : (
@@ -452,6 +549,8 @@ export default function LiveRun({ ds }) {
           You stopped this run, and the model stopped writing. The briefing on the Overview is still the one from the last completed run.
         </Card>
       )}
+
+      <ReviewPanel ds={ds} />
 
       <AgentGraph ds={ds} detectors={detectors} runEvents={runEvents} runStatus={run?.status} />
 

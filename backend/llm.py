@@ -60,6 +60,24 @@ class LLMResult:
 ProgressFn = Callable[[dict], Awaitable[None]]
 
 
+STREAM_CHARS = 16_000  # how much of the live output the dashboard can scroll back through
+
+
+def _progress(parts: list[str], chunks: int, started: float, first_token_at: float | None, now: float,
+              prompt_est: int = 0) -> dict:
+    text = "".join(parts)
+    gen_s = now - first_token_at if first_token_at else 0
+    return {
+        "tokens_out": chunks,
+        "tps": round(chunks / gen_s, 1) if gen_s > 0.5 else None,
+        "waiting_s": round(now - started, 1) if first_token_at is None else None,
+        "text": text[-STREAM_CHARS:],
+        "trimmed": len(text) > STREAM_CHARS,
+        "elapsed_s": round(now - started, 1),   # model time so far, for the live cost
+        "prompt_est": prompt_est,               # prompt tokens, estimated until the call returns
+    }
+
+
 async def chat_json(
     system: str,
     user: str,
@@ -81,6 +99,7 @@ async def chat_json(
         "keep_alive": "30m",
         "options": {"temperature": temperature, "num_predict": max_tokens, "num_ctx": 8192},
     }
+    prompt_est = (len(system) + len(user)) // 4
     started = time.monotonic()
     first_token_at = None
     parts: list[str] = []
@@ -113,13 +132,9 @@ async def chat_json(
                     now = time.monotonic()
                     if on_progress and now - last_report >= 0.6:
                         last_report = now
-                        gen_s = now - first_token_at if first_token_at else 0
-                        await on_progress({
-                            "tokens_out": chunks,
-                            "tps": round(chunks / gen_s, 1) if gen_s > 0.5 else None,
-                            "waiting_s": round(now - started, 1) if first_token_at is None else None,
-                            "tail": "".join(parts)[-280:],
-                        })
+                        await on_progress(_progress(parts, chunks, started, first_token_at, now, prompt_est))
+                if on_progress:  # the throttle skips the last stretch; send the finished text
+                    await on_progress(_progress(parts, chunks, started, first_token_at, time.monotonic(), prompt_est))
     except httpx.ConnectError as e:
         raise LLMConnectionError(f"Ollama not reachable at {BASE}") from e
     except httpx.TimeoutException as e:
@@ -130,7 +145,7 @@ async def chat_json(
         data = json.loads(text)
     except json.JSONDecodeError as e:
         raise LLMError(f"Model returned invalid JSON ({e}); first 200 chars: {text[:200]!r}") from e
-    return LLMResult(
+    res = LLMResult(
         data=data,
         text=text,
         model=MODEL,
@@ -139,6 +154,9 @@ async def chat_json(
         tokens_out=raw.get("eval_count", chunks),
         raw=raw,
     )
+    from . import usage
+    usage.record(MODEL, res.tokens_in, res.tokens_out, latency_ms)
+    return res
 
 
 async def health() -> dict:

@@ -3,11 +3,11 @@ The LogPulse agent graph (LangGraph).
 
   scout ──> baseline ──┬─> detect (error_spike)   ─┐
                        ├─> detect (metric_shift)  ─┤
-                       ├─> ...one per detector...  ─┼─> triage ──> annotate ──> skeptic ──> correlate ──┐
-                       └─> detect (sequence)      ─┘                                                   │
-                                                          END <── verify <── brief <───────────────────┘
-                                                                    │          ^
-                                                                    └─ retry ──┘
+                       ├─> ...one per detector...  ─┼─> triage ──> annotate ──> skeptic ──> correlate ──> oracle ──┐
+                       └─> detect (sequence)      ─┘                                                              │
+                                    END <── review <── advise <── verify <── brief <──────────────────────────────┘
+                                   (approve)  │  ^                 │          ^
+                                              └──┘ reject + note   └─ retry ──┘
 
 - scout     (I Scout)         raw logs -> canonical Parquet + templates (skipped if cached)
 - baseline  (II Cartographer) per-window baselines and mined metrics
@@ -16,9 +16,14 @@ The LogPulse agent graph (LangGraph).
 - annotate  (II Cartographer) LLM gives each important template a meaning (cached)
 - skeptic   (IV Skeptic)      argues each anomaly is benign; dismissed ones are demoted, not deleted
 - correlate (V Correlator)    groups upheld anomalies into incidents and names the root cause
+- oracle    (VI Oracle)       forecasts failure risk per window (trained on early time, tested on later)
 - brief     (III Sentinel)    LLM writes a briefing in which every statement cites evidence ids
 - verify    (Verifier)        deterministic check of every citation and number; failures go
                               back to brief once with the reasons, then are dropped
+- advise    (VII Advisor)     LLM recommends an action per top incident, checked like the briefing;
+                              the playbook fills any gap
+- review    (Human)           the run pauses (LangGraph interrupt) until a person approves, or
+                              rejects with a note, which sends the Advisor back to rethink
 
 Heavy work runs in worker threads so the API stays responsive. Every step
 publishes start/end events with real durations to the event bus, plus:
@@ -40,9 +45,9 @@ from typing import Annotated, TypedDict
 
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Send
+from langgraph.types import Command, Send, interrupt
 
-from . import baseline, brief, cartographer, correlator, events, ingest, llm, sentinel, skeptic
+from . import advisor, baseline, brief, cartographer, correlator, events, ingest, llm, oracle, sentinel, skeptic, usage
 from .config import DATASETS
 
 AGENTS = {
@@ -53,11 +58,17 @@ AGENTS = {
     "annotate": ("II", "Cartographer"),
     "skeptic": ("IV", "Skeptic"),
     "correlate": ("V", "Correlator"),
+    "oracle": ("VI", "Oracle"),
     "brief": ("III", "Sentinel"),
     "verify": ("—", "Verifier"),
+    "advise": ("VII", "Advisor"),
+    "review": ("H", "Human reviewer"),
 }
 
 MAX_BRIEF_ROUNDS = 2
+MAX_REVIEW_ROUNDS = 3
+REVIEWS: dict[str, asyncio.Future] = {}   # run_id -> the pending human decision
+PENDING: dict[str, dict] = {}             # dataset -> what the reviewer is looking at
 
 
 class RunState(TypedDict, total=False):
@@ -78,10 +89,16 @@ class RunState(TypedDict, total=False):
     verify_report: dict
     brief_round: int
     brief: dict
+    forecast: dict
+    advice: dict
+    review_round: int
+    review: dict
 
 
 async def _emit(kind: str, node: str, state: dict, **extra) -> None:
     num, name = AGENTS[node]
+    if kind == "agent_start":
+        usage.set_context(ds=state.get("dataset"), agent=node)  # model calls in this step are billed to it
     await events.publish({
         "type": kind, "agent": name, "numeral": num, "node": node,
         "dataset": state.get("dataset"), "run_id": state.get("run_id"), **extra,
@@ -257,6 +274,26 @@ async def correlate(state: RunState) -> dict:
     return {"correlate": res}
 
 
+async def forecast(state: RunState) -> dict:
+    ds = state["dataset"]
+    res = await _step("oracle", state, lambda: oracle.train(ds),
+                      lambda r: (f"Risk now {r['now']['risk']:.2f} ({r['now']['level']}); test AUC "
+                                 f"{r['test']['auc']}, {r['test']['warned']}/{r['test']['onsets']} onsets warned"
+                                 if r.get("trained") else r.get("reason", "not trained")))
+    if res.get("trained"):
+        t = res["test"]
+        await _decide("oracle", state, "forecast",
+                      f"{res['question']} Trained on the first 70% of time, tested on the last 30%: AUC {t['auc']}, "
+                      f"{t['warned']} of {t['onsets']} onsets warned"
+                      f"{', median ' + t['median_lead'] + ' ahead' if t['median_lead'] else ''}. "
+                      f"Target: {'labels' if res['target'] == 'labels' else 'high-severity anomalies (label-blind)'}")
+    await _handoff(state, "oracle", "brief",
+                   f"Risk {res['now']['risk']:.2f} for the next {res['horizon']}" if res.get("trained")
+                   else "No forecast (too little history)")
+    slim = {k: v for k, v in res.items() if k != "risk"}
+    return {"forecast": slim}
+
+
 async def write_brief(state: RunState) -> dict:
     ds = state["dataset"]
     rnd = state.get("brief_round", 0) + 1
@@ -305,7 +342,7 @@ async def verify_brief(state: RunState) -> dict:
                           f"Retry budget used; {len(report['problems'])} unsupported statement(s) dropped")
         else:
             await _decide("verify", state, "accept", f"All {report['checked']} statements cite real evidence")
-        await _handoff(state, "verify", "dashboard", "Verified briefing published")
+        await _handoff(state, "verify", "advise", "Verified briefing; recommend actions for the top incidents")
     else:
         await _decide("verify", state, "send back",
                       f"{len(report['problems'])} statement(s) failed; reasons returned to the Sentinel")
@@ -317,6 +354,63 @@ def after_verify(state: RunState) -> str:
     if state.get("brief"):
         return "done"
     return "retry"
+
+
+async def advise(state: RunState) -> dict:
+    ds = state["dataset"]
+    rnd = state.get("review_round", 0) + 1
+    note = (state.get("review") or {}).get("note") if rnd > 1 else None
+    previous = (state.get("advice") or {}).get("recommendations") if rnd > 1 else None
+    await _emit("agent_start", "advise", state, round=rnd)
+    t0 = time.monotonic()
+    res = await advisor.advise(ds, note, previous, on_progress=_streamer("advise", state, round=rnd))
+    if res.get("error"):
+        await _emit("llm_call", "advise", state, ok=False, error=res["error"], ms=0, round=rnd)
+    else:
+        await _emit("llm_call", "advise", state, ok=True, ms=res["ms"], tokens_in=res["tokens_in"],
+                    tokens_out=res["tokens_out"], round=rnd)
+    await _emit("agent_end", "advise", state, ms=round((time.monotonic() - t0) * 1000), round=rnd,
+                summary=f"{len(res['recommendations'])} actions: {res['from_model']} from the model, "
+                        f"{res['from_playbook']} from the playbook")
+    if res["dropped"]:
+        await _decide("advise", state, "dropped",
+                      f"{len(res['dropped'])} model recommendation(s) failed the evidence check and were replaced "
+                      f"by playbook rules")
+    if note:
+        await _decide("advise", state, "rethought", f"Rewrote the actions to address the reviewer: \"{note[:160]}\"")
+    advisor.save(ds, res, {"status": "pending"})
+    await _handoff(state, "advise", "review", f"{len(res['recommendations'])} recommended actions for approval")
+    return {"advice": res, "review_round": rnd}
+
+
+async def review(state: RunState) -> dict:
+    """Human-in-the-loop gate: the graph pauses here until a person decides."""
+    decision = interrupt({"round": state.get("review_round", 1)})
+    ds = state["dataset"]
+    approved = bool(decision.get("approve"))
+    note = (decision.get("note") or "").strip()
+    rec = {"status": "approved" if approved else "rejected", "note": note or None,
+           "round": state.get("review_round", 1), "ts": time.time()}
+    last = not approved and state.get("review_round", 1) >= MAX_REVIEW_ROUNDS
+    if last:
+        rec["status"] = "rejected (final)"
+    advisor.save(ds, state["advice"], rec)
+    await _emit("agent_end", "review", state, ms=0, summary=f"Reviewer {rec['status']}" + (f": {note}" if note else ""))
+    await _decide("review", state, rec["status"],
+                  (f"A person approved {len(state['advice']['recommendations'])} actions" if approved else
+                   f"A person rejected the actions{': ' + note if note else ''}"
+                   + ("; review budget used, the run ends without approval" if last else "; the Advisor rethinks")))
+    if approved or last:
+        await _handoff(state, "review", "dashboard", "Briefing, forecast and approved actions published"
+                       if approved else "Published as rejected by the reviewer")
+    else:
+        await _handoff(state, "review", "advise", f"Rejected with a note: {note or '(no note)'}")
+    return {"review": rec}
+
+
+def after_review(state: RunState) -> str:
+    r = state.get("review") or {}
+    return "rethink" if r.get("status") == "rejected" else "done"
 
 
 # ---------------------------------------------------------------- graph
@@ -332,6 +426,9 @@ def build_graph():
     g.add_node("correlate", correlate)
     g.add_node("brief", write_brief)
     g.add_node("verify", verify_brief)
+    g.add_node("oracle", forecast)
+    g.add_node("advise", advise)
+    g.add_node("review", review)
     g.add_edge(START, "scout")
     g.add_edge("scout", "baseline")
     g.add_conditional_edges("baseline", fan_out, ["detect"])
@@ -339,9 +436,12 @@ def build_graph():
     g.add_edge("triage", "annotate")
     g.add_edge("annotate", "skeptic")
     g.add_edge("skeptic", "correlate")
-    g.add_edge("correlate", "brief")
+    g.add_edge("correlate", "oracle")
+    g.add_edge("oracle", "brief")
     g.add_edge("brief", "verify")
-    g.add_conditional_edges("verify", after_verify, {"retry": "brief", "done": END})
+    g.add_conditional_edges("verify", after_verify, {"retry": "brief", "done": "advise"})
+    g.add_edge("advise", "review")
+    g.add_conditional_edges("review", after_review, {"rethink": "advise", "done": END})
     return g.compile(checkpointer=InMemorySaver())
 
 
@@ -350,7 +450,8 @@ GRAPH = build_graph()
 TOPOLOGY = {
     "nodes": [{"id": k, "numeral": v[0], "agent": v[1]} for k, v in AGENTS.items()],
     "edges": [["scout", "baseline"], ["baseline", "detect"], ["detect", "triage"], ["triage", "annotate"],
-              ["annotate", "skeptic"], ["skeptic", "correlate"], ["correlate", "brief"], ["brief", "verify"], ["verify", "brief"]],
+              ["annotate", "skeptic"], ["skeptic", "correlate"], ["correlate", "oracle"], ["oracle", "brief"],
+              ["brief", "verify"], ["verify", "brief"], ["verify", "advise"], ["advise", "review"], ["review", "advise"]],
     "fan_out": {"detect": list(sentinel.DETECTORS)},
 }
 
@@ -360,25 +461,97 @@ async def run(dataset: str, force_ingest: bool = False) -> dict:
         raise ValueError(f"Unknown dataset {dataset!r}")
     run_id = f"RUN-{uuid.uuid4().hex[:8]}"
     await events.publish({"type": "run_start", "dataset": dataset, "run_id": run_id})
+    usage.set_context(ds=dataset, run_id=run_id)
     t0 = time.monotonic()
+    waited = 0.0   # time parked at the human gate: the machine is idle then
+
+    def work_ms() -> int:
+        return round((time.monotonic() - t0 - waited) * 1000)
+    config = {"configurable": {"thread_id": run_id}}
     try:
         final = await GRAPH.ainvoke(
-            {"run_id": run_id, "dataset": dataset, "force_ingest": force_ingest, "candidates": []},
-            config={"configurable": {"thread_id": run_id}},
-        )
+            {"run_id": run_id, "dataset": dataset, "force_ingest": force_ingest, "candidates": []}, config=config)
+        while final.get("__interrupt__"):
+            # paused at the human gate: wait for a person, then resume the graph from its checkpoint
+            fut = asyncio.get_running_loop().create_future()
+            REVIEWS[run_id] = fut
+            PENDING[dataset] = {"run_id": run_id, "round": final.get("review_round", 1), "since": time.time()}
+            await events.publish({"type": "review_request", "dataset": dataset, "run_id": run_id,
+                                  "agent": "Human reviewer", "numeral": "H", "node": "review",
+                                  "round": final.get("review_round", 1),
+                                  "actions": len((final.get("advice") or {}).get("recommendations", [])),
+                                  "summary": "Waiting for a person to approve or reject the recommended actions"})
+            w0 = time.monotonic()
+            try:
+                decision = await fut
+            finally:
+                waited += time.monotonic() - w0
+                REVIEWS.pop(run_id, None)
+                PENDING.pop(dataset, None)
+            final = await GRAPH.ainvoke(Command(resume=decision), config=config)
     except asyncio.CancelledError:
+        usage.record_run(dataset, run_id, work_ms(), "cancelled")
         await events.publish({"type": "run_cancelled", "dataset": dataset, "run_id": run_id,
                               "ms": round((time.monotonic() - t0) * 1000),
                               "summary": "Stopped by a human operator"})
         raise
     except Exception as e:
+        usage.record_run(dataset, run_id, work_ms(), "failed")
         await events.publish({"type": "run_fail", "dataset": dataset, "run_id": run_id,
                               "error": f"{type(e).__name__}: {e}"[:400]})
         raise
-    await events.publish({"type": "run_end", "dataset": dataset, "run_id": run_id,
+    usage.record_run(dataset, run_id, work_ms(), "done")
+    await events.publish({"type": "run_end", "dataset": dataset, "run_id": run_id, "work_ms": work_ms(),
                           "ms": round((time.monotonic() - t0) * 1000),
                           "anomalies": final["triage"]["anomalies"]})
     return {"run_id": run_id, "triage": final["triage"], "profile": final["profile"]}
+
+
+def submit_review(dataset: str, approve: bool, note: str | None) -> dict:
+    pend = PENDING.get(dataset)
+    if not pend:
+        raise KeyError("No review is waiting on this dataset")
+    fut = REVIEWS.get(pend["run_id"])
+    if not fut or fut.done():
+        raise KeyError("No review is waiting on this dataset")
+    fut.set_result({"approve": approve, "note": note})
+    return {"run_id": pend["run_id"], "approve": approve, "note": note}
+
+
+async def review_saved(dataset: str, approve: bool, note: str | None) -> dict:
+    """The human gate without a run: approve the saved recommendations, or reject them
+    with a note and the Advisor rethinks in the background (a new round to review)."""
+    a = advisor.load(dataset)
+    if not a or not a.get("recommendations"):
+        raise KeyError("No recommendations to review yet: run the agents first")
+    rnd = int((a.get("review") or {}).get("round") or 0) + 1
+    body = {k: v for k, v in a.items() if k != "review"}
+    base = {"type": "advice_reviewed", "dataset": dataset, "agent": "Human reviewer", "numeral": "H", "node": "review",
+            "approve": approve, "note": note, "round": rnd}
+    if approve:
+        advisor.save(dataset, body, {"status": "approved", "note": note, "round": rnd, "ts": time.time()})
+        await events.publish({**base, "summary": "Approved the recommended actions"})
+        return {"approve": True, "round": rnd}
+    advisor.save(dataset, body, {"status": "rethinking", "note": note, "round": rnd, "ts": time.time()})
+    await events.publish({**base, "summary": f"Rejected: {note}"})
+
+    async def rethink() -> None:
+        usage.set_context(ds=dataset, agent="advise")
+        try:
+            res = await advisor.advise(dataset, note, a["recommendations"])
+            advisor.save(dataset, res, {"status": "not reviewed", "round": rnd, "after_note": note})
+            await events.publish({"type": "advice_updated", "dataset": dataset, "agent": "Advisor", "numeral": "VII",
+                                  "node": "advise", "round": rnd, "summary": res.get("summary", "")})
+        except Exception as e:  # noqa: BLE001 - surface the failure, keep the old advice
+            advisor.save(dataset, body, {"status": "rejected", "note": note, "round": rnd, "ts": time.time()})
+            await events.publish({"type": "advice_updated", "dataset": dataset, "agent": "Advisor", "numeral": "VII",
+                                  "node": "advise", "round": rnd, "error": f"{type(e).__name__}: {e}"[:300]})
+
+    RETHINK[dataset] = asyncio.create_task(rethink())
+    return {"approve": False, "round": rnd, "rethinking": True}
+
+
+RETHINK: dict[str, asyncio.Task] = {}
 
 
 if __name__ == "__main__":

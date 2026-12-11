@@ -131,7 +131,7 @@ def tail_lines(path: Path, n: int = 50) -> list[str]:
 
 def clean_ts(s: str, fmt: str) -> str:
     s = s.strip().strip("[]").rstrip(",")
-    if "T" in fmt or fmt.startswith("%Y-%m-%d %H"):
+    if ("T" in fmt or fmt.startswith("%Y-%m-%d %H")) and not fmt.endswith("Z") and "%z" not in fmt:
         s = _TZ_TAIL.sub("", s)
     return s
 
@@ -474,19 +474,27 @@ PROPOSE_SYSTEM = """You write parsers for log files. Given sample lines, return:
 Return JSON only. Do not invent fields that are not in the lines."""
 
 
-async def learn_with_model(path: Path, on_progress=None, feedback: dict | None = None) -> dict:
+async def learn_with_model(
+    path: Path, on_progress=None, feedback: dict | None = None,
+    extra_held: list[str] | None = None, all_paths: list[Path] | None = None,
+) -> dict:
     """Stage 2: the local model proposes a regex; code checks it on held-out lines."""
     from . import llm
     path = Path(path)
     learn_lines, held = sample(path)
+    if extra_held:
+        held = held + extra_held
     shown = "\n".join(ln[:300] for ln in learn_lines[:25])
     user = f"Sample lines:\n{shown}"
     if feedback:
+        err_line = f"Error: {feedback['error']}\n" if feedback.get("error") else ""
         user += (f"\n\nYour previous regex was:\n{feedback['regex']}\nIt parsed only "
-                 f"{feedback['rate']:.0%} of held-out lines. Lines it failed on:\n" + "\n".join(feedback["failures"]))
+                 f"{feedback['rate']:.0%} of held-out lines.\n{err_line}"
+                 f"Lines it failed on:\n" + "\n".join(feedback["failures"]))
     res = await llm.chat_json(PROPOSE_SYSTEM, user, PROPOSE_SCHEMA, max_tokens=500, on_progress=on_progress)
     d = res.data
-    spec = {"kind": "regex", "regex": d.get("regex", ""), "ts_format": d.get("ts_format", ""),
+    raw_rx = re.sub(r"\(\?<([A-Za-z_]\w*)>", r"(?P<\1>", d.get("regex", ""))
+    spec = {"kind": "regex", "regex": raw_rx, "ts_format": d.get("ts_format", ""),
             "explanation": d.get("explanation", ""), "level_source": "column",
             "model": res.model, "tokens_in": res.tokens_in, "tokens_out": res.tokens_out}
     try:
@@ -498,24 +506,65 @@ async def learn_with_model(path: Path, on_progress=None, feedback: dict | None =
         return spec
     if "level" not in rx.groupindex:
         spec["level_source"] = "keywords"
-    return _finish(spec, learn_lines, held, path, "model")
+    spec = _finish(spec, learn_lines, held, path, "model")
+    if all_paths and len(all_paths) > 1:
+        tails = []
+        for p in all_paths:
+            tails.extend(tail_lines(p))
+        start, end, span = _span(spec, learn_lines, tails)
+        ws, wname = pick_window(span)
+        spec.update(start=start, end=end, span_s=span, window_s=ws, window=wname)
+    return spec
 
 
-async def learn(path: Path, use_model: bool = True, on_progress=None) -> dict:
-    """Code first; the model only if code cannot explain the lines. Always checked."""
-    spec = learn_by_code(path)
+async def learn_multi(paths: list[Path], use_model: bool = True, on_progress=None) -> dict:
+    """Learn format across one or more .log/.txt files. Code first; model only if needed."""
+    paths = [Path(p) for p in paths]
+    extra_held: list[str] = []
+    for p in paths[1:]:
+        _, h = sample(p)
+        extra_held.extend(h[:HOLDOUT_PER_CUT * 2])
+
+    spec = learn_by_code(paths[0])
+    if spec and extra_held:
+        spec["check"] = check(spec, sample(paths[0])[1] + extra_held)
+        spec["accepted"] = spec["check"]["rate"] >= ACCEPT
+    if spec and len(paths) > 1:
+        tails = []
+        for p in paths:
+            tails.extend(tail_lines(p))
+        start, end, span = _span(spec, sample(paths[0])[0], tails)
+        ws, wname = pick_window(span)
+        spec.update(start=start, end=end, span_s=span, window_s=ws, window=wname)
     if spec and spec["accepted"]:
         return spec
     if not use_model:
         return spec or {"accepted": False, "method": "code", "check": {"rate": 0.0, "failures": []}}
-    proposal = await learn_with_model(path, on_progress=on_progress)
-    if not proposal.get("accepted") and proposal.get("check", {}).get("failures") is not None \
-            and proposal.get("regex"):
-        proposal = await learn_with_model(path, on_progress=on_progress, feedback={
-            "regex": proposal["regex"], "rate": proposal["check"].get("rate", 0.0),
-            "failures": proposal["check"].get("failures", [])[:5]})
+
+    from . import llm
+    try:
+        proposal = await learn_with_model(paths[0], on_progress=on_progress, extra_held=extra_held, all_paths=paths)
+        if not proposal.get("accepted") and proposal.get("check", {}).get("failures") is not None \
+                and proposal.get("regex"):
+            proposal = await learn_with_model(
+                paths[0], on_progress=on_progress, extra_held=extra_held, all_paths=paths,
+                feedback={
+                    "regex": proposal["regex"], "rate": proposal["check"].get("rate", 0.0),
+                    "error": proposal["check"].get("error"),
+                    "failures": proposal["check"].get("failures", [])[:5],
+                },
+            )
+    except llm.LLMError as e:
+        out = spec or {"accepted": False, "method": "code", "check": {"rate": 0.0, "failures": []}}
+        out.setdefault("check", {})["llm_error"] = str(e)[:200]
+        return out
     best = max([s for s in (spec, proposal) if s], key=lambda s: s.get("check", {}).get("rate", 0.0))
     return best
+
+
+async def learn(path: Path, use_model: bool = True, on_progress=None) -> dict:
+    """Code first; the model only if code cannot explain the lines. Always checked."""
+    return await learn_multi([Path(path)], use_model=use_model, on_progress=on_progress)
 
 
 def iter_rows(spec: dict, files: list[Path]) -> Iterator[tuple]:

@@ -62,6 +62,15 @@ export const fmtNum = (x, d = 2) => {
   return x.toFixed(d).replace(/\.?0+$/, '')
 }
 export const fmtMs = (ms) => (ms == null ? '—' : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)} s`)
+// full timestamps everywhere: log time as written in the log, to the second (or millisecond)
+export const stamp = (iso, ms = false) => (iso ? iso.replace('T', ' ').slice(0, ms ? 23 : 19) : '—')
+export const dur = (s) => {
+  if (s == null) return '—'
+  if (s < 60) return `${Math.round(s)} s`
+  if (s < 3600) return `${Math.round(s / 60)} min`
+  const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60)
+  return s < 86400 ? `${h} h${m ? ` ${m} min` : ''}` : `${(s / 86400).toFixed(1)} days`
+}
 export function fmtTime(iso, withDate = true) {
   if (!iso) return '—'
   const d = new Date(iso)
